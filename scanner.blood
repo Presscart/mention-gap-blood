@@ -15,6 +15,28 @@ pub struct HostRecord {
     pub focal_seen: bool = false
     pub gap_pages: u64 = 0
     pub sample_url: str = ""
+    pub matched_pages: u64 = 0
+    pub any_sample_url: str = ""
+}
+
+pub struct SnippetRecord {
+    pub hash_key: u64
+    pub brand_idx: u64
+    pub brand: str
+    pub host: str
+    pub url: str
+    pub offset: u64
+    pub doc_len: u64
+    pub hits_in_doc: u64
+    pub snip_hash: u64
+    pub snippet: str
+}
+
+pub struct AllHostSummary {
+    pub host: str
+    pub pages: u64
+    pub brand_indices: Vec<u64>
+    pub sample_url: str
 }
 
 pub struct WorkerAcc {
@@ -35,6 +57,8 @@ pub struct WorkerAcc {
     pub co_mention_pages: u64 = 0
     pub hosts: std.SecureMap<str, HostRecord>
     pub digests: std.SecureMap<Vec<u8>, u8>
+    pub snippets: Vec<Vec<SnippetRecord>>
+    pub snippet_max_key: Vec<u64>
     pub errors: Vec<str>
 }
 
@@ -74,6 +98,8 @@ pub struct ScanReport {
     pub gap_unique_hosts: u64
     pub co_mention_pages: u64
     pub top_gap_hosts: Vec<GapHostSummary>
+    pub snippets: Vec<SnippetRecord>
+    pub all_hosts: Vec<AllHostSummary>
     pub errors: Vec<str>
 }
 
@@ -81,13 +107,233 @@ priv fn bitset_words(brand_count: u64) -> u64 {
     if brand_count == 0 { 1 } else { (brand_count + 63) / 64 }
 }
 
-priv fn new_worker_acc(brand_count: u64) -> WorkerAcc needs { std.sys.Random } fails { std.sys.IoError } {
+priv fn new_worker_acc(brand_count: u64, want_snippets: bool) -> WorkerAcc needs { std.sys.Random } fails { std.sys.IoError } {
+    let snips: Vec<Vec<SnippetRecord>> = []
+    if want_snippets {
+        for _ in 0u64..brand_count {
+            snips.push([])
+        }
+    }
     WorkerAcc {
         brand_pages: Vec.filled(brand_count, 0u64),
         brand_occurrences: Vec.filled(brand_count, 0u64),
         hosts: std.SecureMap.new<str, HostRecord>()?,
         digests: std.SecureMap.new<Vec<u8>, u8>()?,
+        snippets: snips,
+        snippet_max_key: Vec.filled(brand_count, 0u64),
         errors: [],
+    }
+}
+
+@overflow(wrap)
+priv fn fnv1a_bytes(bytes: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i in 0u64..bytes.len() {
+        h = (h ^ bytes[i].to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fnv1a_hit_key(url: str, offset: u64, brand_idx: u64) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let ub: [u8] = url
+    for i in 0u64..ub.len() {
+        h = (h ^ ub[i].to_u64()) * 1099511628211u64
+    }
+    h = (h ^ 0xffu64) * 1099511628211u64
+    h = (h ^ (offset & 0xffu64)) * 1099511628211u64
+    h = (h ^ ((offset >> 8) & 0xffu64)) * 1099511628211u64
+    h = (h ^ ((offset >> 16) & 0xffu64)) * 1099511628211u64
+    h = (h ^ ((offset >> 24) & 0xffu64)) * 1099511628211u64
+    h = (h ^ (brand_idx & 0xffu64)) * 1099511628211u64
+    h = (h ^ ((brand_idx >> 8) & 0xffu64)) * 1099511628211u64
+    // Final avalanche mix (SplitMix64) so bottom-k order is uniform across URLs
+    let z = h + 0x9e3779b97f4a7c15u64
+    let z1 = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    let z2 = (z1 ^ (z1 >> 27)) * 0x94d049bb133111ebu64
+    z2 ^ (z2 >> 31)
+}
+
+priv fn extract_clean_snippet(payload: [u8], pos: u64, radius: u64) -> str {
+    let n = payload.len()
+    if n == 0 || pos >= n {
+        return ""
+    }
+    let eff_radius = if radius > 4096u64 { 4096u64 } else { radius }
+    let rem = n - pos
+    let raw_start: u64 = if pos > eff_radius { pos - eff_radius } else { 0u64 }
+    let raw_end: u64 = pos + (if eff_radius < rem { eff_radius } else { rem })
+    // Guarantee the matched token starting at `pos` is never cut off
+    let min_end = pos
+    while min_end < n && is_word_byte(payload[min_end]) {
+        min_end += 1
+    }
+    if raw_end < min_end {
+        raw_end = min_end
+    }
+    let start = raw_start
+    let end = raw_end
+    // Snap start forward off a UTF-8 continuation byte or mid-word
+    while start < pos && ((payload[start] & 0xc0u8) == 0x80u8 || (start > 0 && is_word_byte(payload[start]) && is_word_byte(payload[start - 1]))) {
+        start += 1
+    }
+    // Snap end backward off a UTF-8 continuation byte or mid-word, never crossing min_end
+    while end > min_end && end < n && ((payload[end] & 0xc0u8) == 0x80u8 || is_word_byte(payload[end])) {
+        end -= 1
+    }
+    // Always preserve valid UTF-8 codepoint boundaries
+    while start < end && (payload[start] & 0xc0u8) == 0x80u8 {
+        start += 1
+    }
+    while end > start && end < n && (payload[end] & 0xc0u8) == 0x80u8 {
+        end -= 1
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    let prev_space = true
+    for i in start..end {
+        let b = payload[i]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b < 0x20u8 {
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn recompute_max_key(bucket: [SnippetRecord]) -> u64 {
+    let mx: u64 = 0
+    for i in 0u64..bucket.len() {
+        if bucket[i].hash_key > mx {
+            mx = bucket[i].hash_key
+        }
+    }
+    mx
+}
+
+priv fn insert_snippet_bounded(
+    mut bucket: Vec<SnippetRecord>,
+    max_key: u64,
+    move rec: SnippetRecord,
+    max_per_brand: u64,
+    max_per_pair: u64,
+) -> u64 {
+    if max_per_brand == 0 || max_per_pair == 0 {
+        return max_key
+    }
+    if bucket.len() >= max_per_brand && rec.hash_key >= max_key {
+        return max_key
+    }
+    // Dedup identical normalized snippet hash within this brand (keeps smallest hash_key without violating host cap)
+    for i in 0u64..bucket.len() {
+        if bucket[i].snip_hash == rec.snip_hash {
+            if rec.hash_key < bucket[i].hash_key {
+                if bucket[i].host == rec.host {
+                    bucket[i] = move rec
+                    return recompute_max_key(bucket.view_of())
+                }
+                let rec_host_count: u64 = 0
+                for j in 0u64..bucket.len() {
+                    if bucket[j].host == rec.host {
+                        rec_host_count += 1
+                    }
+                }
+                if rec_host_count < max_per_pair {
+                    bucket[i] = move rec
+                    return recompute_max_key(bucket.view_of())
+                }
+            }
+            return max_key
+        }
+    }
+    // Enforce per-(brand, host) cap
+    let pair_count: u64 = 0
+    let pair_worst_idx: u64 = 0
+    let pair_worst_key: u64 = 0
+    for i in 0u64..bucket.len() {
+        if bucket[i].host == rec.host {
+            if pair_count == 0 || bucket[i].hash_key > pair_worst_key {
+                pair_worst_idx = i
+                pair_worst_key = bucket[i].hash_key
+            }
+            pair_count += 1
+        }
+    }
+    if pair_count >= max_per_pair {
+        if rec.hash_key < pair_worst_key {
+            bucket[pair_worst_idx] = move rec
+            return recompute_max_key(bucket.view_of())
+        }
+        return max_key
+    }
+    if bucket.len() < max_per_brand {
+        let rk = rec.hash_key
+        bucket.push(move rec)
+        return if rk > max_key { rk } else { max_key }
+    }
+    // Replace global worst entry in bucket
+    let worst_idx: u64 = 0
+    let worst_key: u64 = bucket[0].hash_key
+    for i in 1u64..bucket.len() {
+        if bucket[i].hash_key > worst_key {
+            worst_key = bucket[i].hash_key
+            worst_idx = i
+        }
+    }
+    if rec.hash_key < worst_key {
+        bucket[worst_idx] = move rec
+        return recompute_max_key(bucket.view_of())
+    }
+    max_key
+}
+
+priv fn capture_page_snippets(
+    mut acc: WorkerAcc,
+    cfg: ScanConfig,
+    host: str,
+    url: str,
+    payload: [u8],
+    hit_flags: [u8],
+    occs: [u64],
+    first_pos: [u64],
+) {
+    let max_brand = cfg.snippets_per_brand
+    let max_pair = cfg.snippets_per_pair
+    if max_brand == 0 || max_pair == 0 { return }
+    for bi in 0u64..cfg.brands.len() {
+        if hit_flags[bi] == 0u8 { continue }
+        // Never waste a brand's third-party snippet budget on its own owned domains
+        if is_domain_excluded(host, cfg.brands[bi].owned_domains.view_of()) {
+            continue
+        }
+        let pos = first_pos[bi]
+        let hk = fnv1a_hit_key(url, pos, bi)
+        if acc.snippets[bi].len() >= max_brand && hk >= acc.snippet_max_key[bi] {
+            continue
+        }
+        let snip = extract_clean_snippet(payload, pos, cfg.snippet_radius)
+        let sb: [u8] = snip
+        let sh = fnv1a_bytes(sb)
+        let rec = SnippetRecord {
+            hash_key: hk,
+            brand_idx: bi,
+            brand: cfg.brands[bi].name.clone(),
+            host: host.clone(),
+            url: url.clone(),
+            offset: pos,
+            doc_len: payload.len(),
+            hits_in_doc: occs[bi],
+            snip_hash: sh,
+            snippet: snip,
+        }
+        let cur_max = acc.snippet_max_key[bi]
+        let new_max = insert_snippet_bounded(mut acc.snippets[bi], cur_max, move rec, max_brand, max_pair)
+        acc.snippet_max_key[bi] = new_max
     }
 }
 
@@ -160,6 +406,10 @@ priv fn record_hits(
                 if focal_hit {
                     hr.focal_seen = true
                 }
+                hr.matched_pages += 1
+                if hr.any_sample_url.is_empty() || url < hr.any_sample_url {
+                    hr.any_sample_url = url.clone()
+                }
                 if is_gap_page {
                     hr.gap_pages += 1
                     if hr.sample_url.is_empty() || url < hr.sample_url {
@@ -182,6 +432,8 @@ priv fn record_hits(
                 focal_seen: focal_hit,
                 gap_pages: gp,
                 sample_url: sample,
+                matched_pages: 1u64,
+                any_sample_url: url.clone(),
             })
         },
     }
@@ -193,6 +445,7 @@ priv fn process_warc_record(
     cfg: ScanConfig,
     mut hit_flags: Vec<u8>,
     mut occs: Vec<u64>,
+    mut first_pos: Vec<u64>,
     warc_type: str,
     target_uri: [u8],
     warc_date: str,
@@ -260,12 +513,20 @@ priv fn process_warc_record(
         hit_flags[bi] = 0u8
         occs[bi] = 0u64
     }
-    let any = trie.scan(payload, mut hit_flags.slice_mut(0, trie.brand_count), mut occs.slice_mut(0, trie.brand_count))
+    let want_snips = cfg.emit_snippets.is_some()
+    let any = if want_snips {
+        trie.scan_with_pos(payload, mut hit_flags.slice_mut(0, trie.brand_count), mut occs.slice_mut(0, trie.brand_count), mut first_pos.slice_mut(0, trie.brand_count))
+    } else {
+        trie.scan(payload, mut hit_flags.slice_mut(0, trie.brand_count), mut occs.slice_mut(0, trie.brand_count))
+    }
     if any {
         let ub = std.bytes.Bytes.with_capacity(target_uri.len())
         ub.push_bytes(target_uri)
         let url_str = ub.into_str_lossy()
         record_hits(mut acc, host, url_str, hit_flags.view_of(), occs.view_of(), trie.brand_count, cfg.focal_brand_idx)
+        if want_snips {
+            capture_page_snippets(mut acc, cfg, host, url_str, payload, hit_flags.view_of(), occs.view_of(), first_pos.view_of())
+        }
     }
 }
 
@@ -277,6 +538,7 @@ priv fn feed_decoded_chunk(
     cfg: ScanConfig,
     mut hit_flags: Vec<u8>,
     mut occs: Vec<u64>,
+    mut first_pos: Vec<u64>,
 ) fails { FramingError } {
     acc.bytes_decompressed += chunk.len()
     framer.feed(chunk) { rec =>
@@ -286,6 +548,7 @@ priv fn feed_decoded_chunk(
             cfg,
             mut hit_flags,
             mut occs,
+            mut first_pos,
             rec.0,
             rec.1,
             rec.2,
@@ -305,6 +568,7 @@ priv fn scan_gzip_stream<E>(
     cfg: ScanConfig,
     mut hit_flags: Vec<u8>,
     mut occs: Vec<u64>,
+    mut first_pos: Vec<u64>,
 ) fails { E, std.compress.gzip.Error, FramingError } {
     let dec = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX })
     let framer = WarcFramer.new()
@@ -319,13 +583,13 @@ priv fn scan_gzip_stream<E>(
         let step = dec.push_bounded(initial[init_at..initial.len()], 65536, mut out)?
         init_at += step.0
         if step.1 > 0 {
-            feed_decoded_chunk(mut framer, out.view_of(), mut acc, trie, cfg, mut hit_flags, mut occs)?
+            feed_decoded_chunk(mut framer, out.view_of(), mut acc, trie, cfg, mut hit_flags, mut occs, mut first_pos)?
         }
         while true {
             out.clear()
             let drain = dec.push_bounded(empty, 65536, mut out)?
             if drain.1 == 0 { break }
-            feed_decoded_chunk(mut framer, out.view_of(), mut acc, trie, cfg, mut hit_flags, mut occs)?
+            feed_decoded_chunk(mut framer, out.view_of(), mut acc, trie, cfg, mut hit_flags, mut occs, mut first_pos)?
         }
     }
 
@@ -341,13 +605,13 @@ priv fn scan_gzip_stream<E>(
             let step = dec.push_bounded(slice[at..slice.len()], 65536, mut out)?
             at += step.0
             if step.1 > 0 {
-                feed_decoded_chunk(mut framer, out.view_of(), mut acc, trie, cfg, mut hit_flags, mut occs)?
+                feed_decoded_chunk(mut framer, out.view_of(), mut acc, trie, cfg, mut hit_flags, mut occs, mut first_pos)?
             }
             while true {
                 out.clear()
                 let drain = dec.push_bounded(empty, 65536, mut out)?
                 if drain.1 == 0 { break }
-                feed_decoded_chunk(mut framer, out.view_of(), mut acc, trie, cfg, mut hit_flags, mut occs)?
+                feed_decoded_chunk(mut framer, out.view_of(), mut acc, trie, cfg, mut hit_flags, mut occs, mut first_pos)?
             }
         }
     }
@@ -357,7 +621,7 @@ priv fn scan_gzip_stream<E>(
         out.clear()
         let emitted = dec.finish_bounded(65536, mut out)?
         if emitted > 0 {
-            feed_decoded_chunk(mut framer, out.view_of(), mut acc, trie, cfg, mut hit_flags, mut occs)?
+            feed_decoded_chunk(mut framer, out.view_of(), mut acc, trie, cfg, mut hit_flags, mut occs, mut first_pos)?
         } else if !dec.is_finished() {
             break
         }
@@ -373,17 +637,18 @@ priv fn scan_plain_stream<E>(
     cfg: ScanConfig,
     mut hit_flags: Vec<u8>,
     mut occs: Vec<u64>,
+    mut first_pos: Vec<u64>,
 ) fails { E, FramingError } {
     let framer = WarcFramer.new()
     let raw_in = std.bytes.Bytes.with_capacity(65536)
     if initial.len() > 0 {
-        feed_decoded_chunk(mut framer, initial, mut acc, trie, cfg, mut hit_flags, mut occs)?
+        feed_decoded_chunk(mut framer, initial, mut acc, trie, cfg, mut hit_flags, mut occs, mut first_pos)?
     }
     while true {
         raw_in.clear()
         let got = read_next(mut raw_in)?
         if got == 0 { break }
-        feed_decoded_chunk(mut framer, raw_in.view_of(), mut acc, trie, cfg, mut hit_flags, mut occs)?
+        feed_decoded_chunk(mut framer, raw_in.view_of(), mut acc, trie, cfg, mut hit_flags, mut occs, mut first_pos)?
     }
     framer.finish()?
 }
@@ -395,6 +660,7 @@ priv fn scan_wet_file_inner(
     cfg: ScanConfig,
     mut hit_flags: Vec<u8>,
     mut occs: Vec<u64>,
+    mut first_pos: Vec<u64>,
 ) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.compress.gzip.Error, FramingError } {
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
     defer std.sys.Fs.close_quiet(move fd)
@@ -424,6 +690,7 @@ priv fn scan_wet_file_inner(
             cfg,
             mut hit_flags,
             mut occs,
+            mut first_pos,
         )?
     } else {
         scan_plain_stream<std.os.Errno>(
@@ -436,6 +703,7 @@ priv fn scan_wet_file_inner(
             cfg,
             mut hit_flags,
             mut occs,
+            mut first_pos,
         )?
     }
 }
@@ -446,6 +714,7 @@ priv fn scan_stdin_inner(
     cfg: ScanConfig,
     mut hit_flags: Vec<u8>,
     mut occs: Vec<u64>,
+    mut first_pos: Vec<u64>,
 ) needs { std.sys.Stdio } fails { std.sys.IoError, std.compress.gzip.Error, FramingError } {
     let init = std.bytes.Bytes.with_capacity(65536)
     while init.len() < 2 {
@@ -469,6 +738,7 @@ priv fn scan_stdin_inner(
             cfg,
             mut hit_flags,
             mut occs,
+            mut first_pos,
         )?
     } else {
         scan_plain_stream<std.sys.IoError>(
@@ -481,6 +751,7 @@ priv fn scan_stdin_inner(
             cfg,
             mut hit_flags,
             mut occs,
+            mut first_pos,
         )?
     }
 }
@@ -522,6 +793,7 @@ priv fn scan_local_text_file(
     cfg: ScanConfig,
     mut hit_flags: Vec<u8>,
     mut occs: Vec<u64>,
+    mut first_pos: Vec<u64>,
 ) needs { std.sys.Fs } {
     let st_res = try std.sys.Fs.lstat(path)
     let .Ok(st) = st_res else {
@@ -548,9 +820,17 @@ priv fn scan_local_text_file(
         hit_flags[bi] = 0u8
         occs[bi] = 0u64
     }
-    let any = trie.scan(data.view_of(), mut hit_flags.slice_mut(0, trie.brand_count), mut occs.slice_mut(0, trie.brand_count))
+    let want_snips = cfg.emit_snippets.is_some()
+    let any = if want_snips {
+        trie.scan_with_pos(data.view_of(), mut hit_flags.slice_mut(0, trie.brand_count), mut occs.slice_mut(0, trie.brand_count), mut first_pos.slice_mut(0, trie.brand_count))
+    } else {
+        trie.scan(data.view_of(), mut hit_flags.slice_mut(0, trie.brand_count), mut occs.slice_mut(0, trie.brand_count))
+    }
     if any {
         record_hits(mut acc, path, path, hit_flags.view_of(), occs.view_of(), trie.brand_count, cfg.focal_brand_idx)
+        if want_snips {
+            capture_page_snippets(mut acc, cfg, path, path, data.view_of(), hit_flags.view_of(), occs.view_of(), first_pos.view_of())
+        }
     }
 }
 
@@ -567,19 +847,20 @@ priv struct WorkItem {
 }
 
 priv fn scan_one_item(item: WorkItem, trie: Trie, cfg: ScanConfig) -> Option<WorkerAcc> needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.os.Libc } {
-    let acc_res = try new_worker_acc(trie.brand_count)
+    let acc_res = try new_worker_acc(trie.brand_count, cfg.emit_snippets.is_some())
     let .Ok(acc) = acc_res else {
         return .None
     }
     let hit_flags: Vec<u8> = Vec.filled(trie.brand_count, 0u8)
     let occs: Vec<u64> = Vec.filled(trie.brand_count, 0u64)
+    let first_pos: Vec<u64> = Vec.filled(trie.brand_count, 0u64)
 
     match item.kind {
         .LocalTextFile => {
-            scan_local_text_file(item.path, mut acc, trie, cfg, mut hit_flags, mut occs)
+            scan_local_text_file(item.path, mut acc, trie, cfg, mut hit_flags, mut occs, mut first_pos)
         },
         .WetFile => {
-            scan_wet_file_inner(item.path, mut acc, trie, cfg, mut hit_flags, mut occs) catch {
+            scan_wet_file_inner(item.path, mut acc, trie, cfg, mut hit_flags, mut occs, mut first_pos) catch {
                 std.sys.IoError { .. } => acc.errors.push("${item.path}: io error"),
                 std.os.Errno { .. } => acc.errors.push("${item.path}: os read error"),
                 FramingError { offset, message } => acc.errors.push("${item.path}: framing error at byte $offset: $message"),
@@ -587,7 +868,7 @@ priv fn scan_one_item(item: WorkItem, trie: Trie, cfg: ScanConfig) -> Option<Wor
             }
         },
         .Stdin => {
-            scan_stdin_inner(mut acc, trie, cfg, mut hit_flags, mut occs) catch {
+            scan_stdin_inner(mut acc, trie, cfg, mut hit_flags, mut occs, mut first_pos) catch {
                 std.sys.IoError { .. } => acc.errors.push("<stdin>: io error"),
                 FramingError { offset, message } => acc.errors.push("<stdin>: framing error at byte $offset: $message"),
                 e => acc.errors.push("<stdin>: gzip decode error: $e"),
@@ -597,7 +878,7 @@ priv fn scan_one_item(item: WorkItem, trie: Trie, cfg: ScanConfig) -> Option<Wor
     .Some(acc)
 }
 
-priv fn merge_worker_acc(mut dst: WorkerAcc, src: WorkerAcc, brand_count: u64) {
+priv fn merge_worker_acc(mut dst: WorkerAcc, src: WorkerAcc, cfg: ScanConfig, brand_count: u64) {
     dst.files_processed += src.files_processed
     dst.bytes_decompressed += src.bytes_decompressed
     dst.records_total += src.records_total
@@ -656,6 +937,10 @@ priv fn merge_worker_acc(mut dst: WorkerAcc, src: WorkerAcc, brand_count: u64) {
                     if !hv.sample_url.is_empty() && (hr.sample_url.is_empty() || hv.sample_url < hr.sample_url) {
                         hr.sample_url = hv.sample_url.clone()
                     }
+                    hr.matched_pages += hv.matched_pages
+                    if !hv.any_sample_url.is_empty() && (hr.any_sample_url.is_empty() || hv.any_sample_url < hr.any_sample_url) {
+                        hr.any_sample_url = hv.any_sample_url.clone()
+                    }
                 }
             },
             .None => {
@@ -664,8 +949,33 @@ priv fn merge_worker_acc(mut dst: WorkerAcc, src: WorkerAcc, brand_count: u64) {
                     focal_seen: hv.focal_seen,
                     gap_pages: hv.gap_pages,
                     sample_url: hv.sample_url.clone(),
+                    matched_pages: hv.matched_pages,
+                    any_sample_url: hv.any_sample_url.clone(),
                 })
             },
+        }
+    }
+
+    if cfg.emit_snippets.is_some() {
+        for bi in 0u64..brand_count {
+            let cur_max = dst.snippet_max_key[bi]
+            for si in 0u64..src.snippets[bi].len() {
+                let sr = src.snippets[bi][si]
+                let copy = SnippetRecord {
+                    hash_key: sr.hash_key,
+                    brand_idx: sr.brand_idx,
+                    brand: sr.brand.clone(),
+                    host: sr.host.clone(),
+                    url: sr.url.clone(),
+                    offset: sr.offset,
+                    doc_len: sr.doc_len,
+                    hits_in_doc: sr.hits_in_doc,
+                    snip_hash: sr.snip_hash,
+                    snippet: sr.snippet.clone(),
+                }
+                cur_max = insert_snippet_bounded(mut dst.snippets[bi], cur_max, move copy, cfg.snippets_per_brand, cfg.snippets_per_pair)
+            }
+            dst.snippet_max_key[bi] = cur_max
         }
     }
 }
@@ -705,7 +1015,7 @@ pub fn run_scan(cfg: ScanConfig, trie: Trie) -> ScanReport needs { std.sys.Fs, s
         }
     }
 
-    let merged = new_worker_acc(trie.brand_count)?
+    let merged = new_worker_acc(trie.brand_count, cfg.emit_snippets.is_some())?
     for pe in move pre_errors {
         merged.errors.push(move pe)
     }
@@ -718,7 +1028,7 @@ pub fn run_scan(cfg: ScanConfig, trie: Trie) -> ScanReport needs { std.sys.Fs, s
     if cfg.threads <= 1 || items.len() <= 1 || has_stdin {
         for i in 0u64..items.len() {
             match scan_one_item(WorkItem { kind: items[i].kind, path: items[i].path.clone() }, trie, cfg) {
-                .Some(part) => merge_worker_acc(mut merged, part, trie.brand_count),
+                .Some(part) => merge_worker_acc(mut merged, part, cfg, trie.brand_count),
                 .None => merged.errors.push("${items[i].path}: failed to initialize worker map"),
             }
         }
@@ -729,7 +1039,7 @@ pub fn run_scan(cfg: ScanConfig, trie: Trie) -> ScanReport needs { std.sys.Fs, s
         }
         for i in 0u64..parts.len() {
             match parts[i] {
-                .Some(part) => merge_worker_acc(mut merged, part, trie.brand_count),
+                .Some(part) => merge_worker_acc(mut merged, part, cfg, trie.brand_count),
                 .None => merged.errors.push("${items[i].path}: failed to initialize worker map"),
             }
         }
@@ -739,6 +1049,8 @@ pub fn run_scan(cfg: ScanConfig, trie: Trie) -> ScanReport needs { std.sys.Fs, s
     let brand_unique_hosts: Vec<u64> = Vec.filled(trie.brand_count, 0u64)
     let gap_unique_hosts: u64 = 0
     let gap_hosts: Vec<GapHostSummary> = []
+    let all_hosts: Vec<AllHostSummary> = []
+    let want_all_hosts = cfg.out_hosts_jsonl.is_some()
 
     let hkeys = merged.hosts.keys_view()
     let hvals = merged.hosts.values_view()
@@ -746,6 +1058,7 @@ pub fn run_scan(cfg: ScanConfig, trie: Trie) -> ScanReport needs { std.sys.Fs, s
         let host = hkeys[i]
         let hr = hvals[i]
         let comps: Vec<str> = []
+        let third_party_bis: Vec<u64> = []
         for bi in 0u64..trie.brand_count {
             if has_bit(hr.brand_bits.view_of(), bi) {
                 brand_unique_hosts[bi] += 1
@@ -753,7 +1066,18 @@ pub fn run_scan(cfg: ScanConfig, trie: Trie) -> ScanReport needs { std.sys.Fs, s
                 if !is_focal {
                     comps.push(cfg.brands[bi].name.clone())
                 }
+                if want_all_hosts && !is_domain_excluded(host, cfg.brands[bi].owned_domains.view_of()) {
+                    third_party_bis.push(bi)
+                }
             }
+        }
+        if want_all_hosts && !third_party_bis.is_empty() {
+            all_hosts.push(AllHostSummary {
+                host: host.clone(),
+                pages: hr.matched_pages,
+                brand_indices: third_party_bis,
+                sample_url: hr.any_sample_url.clone(),
+            })
         }
         if !hr.focal_seen && !comps.is_empty() {
             gap_unique_hosts += 1
@@ -765,6 +1089,47 @@ pub fn run_scan(cfg: ScanConfig, trie: Trie) -> ScanReport needs { std.sys.Fs, s
                     competitors: comps,
                     gap_pages: hr.gap_pages,
                     sample_url: hr.sample_url.clone(),
+                })
+            }
+        }
+    }
+
+    if want_all_hosts {
+        all_hosts.sort_by { a, b =>
+            if a.host < b.host { .Less } else if a.host > b.host { .Greater } else { .Equal }
+        }
+    }
+
+    let flat_snippets: Vec<SnippetRecord> = []
+    if cfg.emit_snippets.is_some() {
+        for bi in 0u64..trie.brand_count {
+            let bsnips = merged.snippets[bi]
+            bsnips.sort_by { a, b =>
+                if a.hash_key < b.hash_key {
+                    .Less
+                } else if a.hash_key > b.hash_key {
+                    .Greater
+                } else if a.url < b.url {
+                    .Less
+                } else if a.url > b.url {
+                    .Greater
+                } else {
+                    .Equal
+                }
+            }
+            for si in 0u64..bsnips.len() {
+                let s = bsnips[si]
+                flat_snippets.push(SnippetRecord {
+                    hash_key: s.hash_key,
+                    brand_idx: s.brand_idx,
+                    brand: s.brand.clone(),
+                    host: s.host.clone(),
+                    url: s.url.clone(),
+                    offset: s.offset,
+                    doc_len: s.doc_len,
+                    hits_in_doc: s.hits_in_doc,
+                    snip_hash: s.snip_hash,
+                    snippet: s.snippet.clone(),
                 })
             }
         }
@@ -821,6 +1186,8 @@ pub fn run_scan(cfg: ScanConfig, trie: Trie) -> ScanReport needs { std.sys.Fs, s
         gap_unique_hosts: gap_unique_hosts,
         co_mention_pages: merged.co_mention_pages,
         top_gap_hosts: gap_hosts,
+        snippets: flat_snippets,
+        all_hosts,
         errors: merged.errors,
     }
 }

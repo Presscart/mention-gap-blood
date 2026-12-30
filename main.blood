@@ -20,6 +20,11 @@ priv fn print_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  --threads <N>             File-level worker threads (default: 1)")
     std.sys.Stdio.eprintln("  --out-json <PATH>         Write canonical JSON report to file")
     std.sys.Stdio.eprintln("  --out-md <PATH>           Write Markdown report to file")
+    std.sys.Stdio.eprintln("  --emit-snippets <PATH>    Write deterministic bottom-k hit snippets JSONL to file")
+    std.sys.Stdio.eprintln("  --out-hosts-jsonl <PATH>  Write all matched hosts and brand indices JSONL to file")
+    std.sys.Stdio.eprintln("  --snippets-per-brand <N>  Max snippets per brand for --emit-snippets (default: 200)")
+    std.sys.Stdio.eprintln("  --snippets-per-pair <N>   Max snippets per (brand, host) pair (default: 2)")
+    std.sys.Stdio.eprintln("  --snippet-radius <N>      Bytes around match to capture in snippet (default: 220)")
     std.sys.Stdio.eprintln("  --format <json|md>        Stdout format when --out-json/--out-md omitted (default: json)")
     std.sys.Stdio.eprintln("  -h, --help                Show this help")
 }
@@ -78,6 +83,24 @@ pub fn main() -> u8 {
                 }
             }
             wrote_file = true
+        }
+        if cfg.emit_snippets is .Some(sp) {
+            let sb = render_snippets_jsonl(report)
+            std.sys.Fs.write_atomic(sp, sb.view_of()) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("error: failed to write --emit-snippets '$sp'")
+                    return 1
+                }
+            }
+        }
+        if cfg.out_hosts_jsonl is .Some(hp) {
+            let hb = render_hosts_jsonl(report)
+            std.sys.Fs.write_atomic(hp, hb.view_of()) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("error: failed to write --out-hosts-jsonl '$hp'")
+                    return 1
+                }
+            }
         }
         if !wrote_file {
             let out_bytes = match cfg.format {

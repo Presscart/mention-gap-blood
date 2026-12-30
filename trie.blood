@@ -236,3 +236,68 @@ pub fn Trie.scan(t: Trie, payload: [u8], mut hit_flags: [u8], mut occs: [u64]) -
     }
     any_hit
 }
+
+/// Same as `Trie.scan`, also recording the byte offset of the first match per brand in `first_pos`.
+@overflow(wrap)
+pub fn Trie.scan_with_pos(t: Trie, payload: [u8], mut hit_flags: [u8], mut occs: [u64], mut first_pos: [u64]) -> bool {
+    let n = payload.len()
+    if n == 0 { return false }
+    let trans = t.trans.view_of()
+    let term_start = t.term_start.view_of()
+    let term_len = t.term_len.view_of()
+    let terms = t.terms.view_of()
+    let pat_bytes = t.pat_bytes.view_of()
+
+    let any_hit = false
+    let i: u64 = 0
+    while i < n && !is_word_byte(payload[i]) {
+        i += 1
+    }
+
+    while i < n {
+        let first = fold_byte(payload[i]).to_u64()
+        let st = trans[first].to_u64()
+        if st != 0 {
+            let j = i + 1
+            while true {
+                let tlen = term_len[st].to_u64()
+                if tlen != 0 && (j == n || !is_word_byte(payload[j])) {
+                    let t0 = term_start[st].to_u64()
+                    let k: u64 = 0
+                    while k < tlen {
+                        let entry = terms[t0 + k]
+                        let ok = if entry.case_sensitive {
+                            check_case_exact(payload, i, pat_bytes, entry.pat_off.to_u64(), entry.pat_len.to_u64())
+                        } else {
+                            true
+                        }
+                        if ok {
+                            let bi = entry.brand_idx.to_u64()
+                            if hit_flags[bi] == 0u8 {
+                                first_pos[bi] = i
+                            }
+                            hit_flags[bi] = 1u8
+                            occs[bi] += 1
+                            any_hit = true
+                        }
+                        k += 1
+                    }
+                }
+                if j >= n { break }
+                let nxt = trans[(st << 8) + fold_byte(payload[j]).to_u64()].to_u64()
+                if nxt == 0 { break }
+                st = nxt
+                j += 1
+            }
+        }
+
+        i += 1
+        while i < n && is_word_byte(payload[i]) {
+            i += 1
+        }
+        while i < n && !is_word_byte(payload[i]) {
+            i += 1
+        }
+    }
+    any_hit
+}

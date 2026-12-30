@@ -1,6 +1,6 @@
 namespace mention_gap
 
-priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+pub fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
     out.push_byte('"')
     let b: [u8] = s
     for i in 0u64..b.len() {
@@ -214,6 +214,55 @@ pub fn render_markdown(r: ScanReport) -> std.bytes.Bytes {
             out.push_str(r.errors[i])
             out.push_byte('\n')
         }
+    }
+    out
+}
+
+pub fn render_snippets_jsonl(r: ScanReport) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(65536)
+    for i in 0u64..r.snippets.len() {
+        let s = r.snippets[i]
+        out.push_str("{\"brand_idx\":")
+        out.push_u64(s.brand_idx)
+        out.push_str(",\"brand\":")
+        push_json_escaped(mut out, s.brand)
+        out.push_str(",\"host\":")
+        push_json_escaped(mut out, s.host)
+        out.push_str(",\"url\":")
+        push_json_escaped(mut out, s.url)
+        out.push_str(",\"offset\":")
+        out.push_u64(s.offset)
+        out.push_str(",\"doc_len\":")
+        out.push_u64(s.doc_len)
+        out.push_str(",\"hits_in_doc\":")
+        out.push_u64(s.hits_in_doc)
+        out.push_str(",\"hash_key\":\"")
+        out.push_hex(s.hash_key, 16, std.enc.Case.Lower)
+        out.push_str("\",\"snip_hash\":\"")
+        out.push_hex(s.snip_hash, 16, std.enc.Case.Lower)
+        out.push_str("\",\"snippet\":")
+        push_json_escaped(mut out, s.snippet)
+        out.push_str("}\n")
+    }
+    out
+}
+
+pub fn render_hosts_jsonl(r: ScanReport) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(65536)
+    for i in 0u64..r.all_hosts.len() {
+        let h = r.all_hosts[i]
+        out.push_str("{\"host\":")
+        push_json_escaped(mut out, h.host)
+        out.push_str(",\"pages\":")
+        out.push_u64(h.pages)
+        out.push_str(",\"brand_indices\":[")
+        for bi in 0u64..h.brand_indices.len() {
+            if bi > 0 { out.push_byte(',') }
+            out.push_u64(h.brand_indices[bi])
+        }
+        out.push_str("],\"sample_url\":")
+        push_json_escaped(mut out, h.sample_url)
+        out.push_str("}\n")
     }
     out
 }

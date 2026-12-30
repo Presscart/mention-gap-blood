@@ -33,6 +33,11 @@ pub struct ScanConfig {
     pub threads: u64 = 1
     pub out_json: Option<str> = .None
     pub out_md: Option<str> = .None
+    pub emit_snippets: Option<str> = .None
+    pub out_hosts_jsonl: Option<str> = .None
+    pub snippets_per_brand: u64 = 200
+    pub snippets_per_pair: u64 = 2
+    pub snippet_radius: u64 = 220
     pub format: OutputFormat = .Json
     pub inputs: Vec<str>
 }
@@ -238,6 +243,11 @@ pub fn parse_cli(args: [str]) -> ScanConfig needs { std.sys.Fs } fails { ConfigE
     let threads: u64 = 1
     let out_json: Option<str> = .None
     let out_md: Option<str> = .None
+    let emit_snippets: Option<str> = .None
+    let out_hosts_jsonl: Option<str> = .None
+    let snippets_per_brand: u64 = 200
+    let snippets_per_pair: u64 = 2
+    let snippet_radius: u64 = 220
     let format: OutputFormat = .Json
     let inputs: Vec<str> = []
 
@@ -325,6 +335,33 @@ pub fn parse_cli(args: [str]) -> ScanConfig needs { std.sys.Fs } fails { ConfigE
             },
             "--out-md" => {
                 out_md = .Some(val.clone())
+            },
+            "--emit-snippets" => {
+                emit_snippets = .Some(val.clone())
+            },
+            "--out-hosts-jsonl" => {
+                out_hosts_jsonl = .Some(val.clone())
+            },
+            "--snippets-per-brand" => {
+                snippets_per_brand = std.num.parse_u64(val) catch {
+                    std.Malformed { .. } => fail ConfigError { message: "invalid --snippets-per-brand '$val'" },
+                    std.Overflow { .. } => fail ConfigError { message: "invalid --snippets-per-brand '$val'" },
+                }
+            },
+            "--snippets-per-pair" => {
+                snippets_per_pair = std.num.parse_u64(val) catch {
+                    std.Malformed { .. } => fail ConfigError { message: "invalid --snippets-per-pair '$val'" },
+                    std.Overflow { .. } => fail ConfigError { message: "invalid --snippets-per-pair '$val'" },
+                }
+            },
+            "--snippet-radius" => {
+                snippet_radius = std.num.parse_u64(val) catch {
+                    std.Malformed { .. } => fail ConfigError { message: "invalid --snippet-radius '$val'" },
+                    std.Overflow { .. } => fail ConfigError { message: "invalid --snippet-radius '$val'" },
+                }
+                if snippet_radius > 4096u64 {
+                    snippet_radius = 4096u64
+                }
             },
             "--format" => {
                 match val {
@@ -423,6 +460,11 @@ pub fn parse_cli(args: [str]) -> ScanConfig needs { std.sys.Fs } fails { ConfigE
         threads,
         out_json,
         out_md,
+        emit_snippets,
+        out_hosts_jsonl,
+        snippets_per_brand,
+        snippets_per_pair,
+        snippet_radius,
         format,
         inputs,
     }

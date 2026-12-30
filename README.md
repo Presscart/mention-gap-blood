@@ -94,6 +94,11 @@ A brands file looks like this:
 | `--top <N>` | Maximum gap hosts to list. Default 50. |
 | `--threads <N>` | Worker threads, one file per worker. Default 1. |
 | `--out-json <PATH>`, `--out-md <PATH>` | Write reports to files instead of stdout. |
+| `--emit-snippets <PATH>` | Write deterministic bottom-k hit context snippets (JSONL) for downstream decision-model verification (`jev-1.13.0`, `gemini-decision-2`), skipping each brand's own `owned_domains`. |
+| `--out-hosts-jsonl <PATH>` | Write every matched third-party host with matched brand indices and host page counts (JSONL). |
+| `--snippets-per-brand <N>` | Maximum snippets per brand for `--emit-snippets`. Default 200. |
+| `--snippets-per-pair <N>` | Maximum snippets per `(brand, host)` pair for `--emit-snippets`. Default 2. |
+| `--snippet-radius <N>` | Bytes captured on each side of the match (clamped to 4096). Default 220. |
 | `--format <json\|md>` | Stdout format. Default `json`. |
 
 Use `-` to read a WET stream from stdin. Exit codes are 0 for success, 1 for input errors and 2 for configuration errors.
