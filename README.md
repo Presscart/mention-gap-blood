@@ -2,7 +2,7 @@
 
 `mention-gap` finds the pages and sites that mention your competitors but never mention you.
 
-It is a streaming scanner for Common Crawl WET archives and local crawl folders, written in **Blood** (`blood-lang` v0.0.28). It uses no third-party packages and builds to a 748 KiB native binary on macOS arm64. Built by [Presscart](https://www.presscart.com/ai-index).
+It is a streaming scanner for Common Crawl WET archives and local crawl folders, written in **Blood** (`blood-lang` v0.0.28). It uses no third-party packages (its `ffi` declaration is only for POSIX file-descriptor reads via `std.os.Libc`; `std.compress.gzip` is Blood's pure standard-library decoder) and builds to a 748 KiB (766 KB) native binary on macOS arm64. Built by [Presscart](https://www.presscart.com/ai-index).
 
 ## Two uses
 
@@ -13,6 +13,13 @@ It is a streaming scanner for Common Crawl WET archives and local crawl folders,
 v0.1 scans HTML as raw bytes. It does not strip tags or decode entities, so a brand name inside a URL, attribute or script counts as a mention. Use Markdown or text exports when you need visible text only.
 
 ## Quickstart
+
+Install the Blood toolchain (macOS arm64 / Linux, see [blood-lang.org](https://blood-lang.org) and [anomalyco/blood](https://github.com/anomalyco/blood)):
+
+```sh
+curl -fsSL https://blood-lang.org/install.sh | sh
+export PATH="$HOME/.blood/bin:$PATH"
+```
 
 Build with Blood v0.0.28:
 
@@ -113,20 +120,21 @@ Use `-` to read a WET stream from stdin. Exit codes are 0 for success, 1 for inp
 
 ## Benchmarks
 
-Apple M4 Max, median wall time in seconds. Every implementation had to produce byte-identical JSON. "Fastest Rust" is the best of five Rust builds, except in the last row.
+Apple M4 Max, median wall time in seconds. Every implementation had to produce byte-identical JSON. "Fastest Rust" is the best of five Rust builds.
 
 | Workload | Blood | Fastest Rust | Result |
 | --- | ---: | ---: | --- |
-| 1 compressed WET file, 1 thread | 0.445 | 0.439 | Near tie |
-| 1 uncompressed WET file, 2 patterns | 0.135 | 0.085 | Rust |
-| 1 uncompressed WET file, 25 patterns | 0.157 | 0.120 | Rust |
-| 1 uncompressed WET file, 200 patterns | 0.187 | 0.196 | Blood |
-| 10 compressed WET files, 10 threads | 0.698 | 0.551 | Rust |
-| 2,000 local `.md` files, 1 thread | 0.066 | 0.049 | Rust |
-| 2,000 local `.md` files, 10 threads | 0.026 | 0.021 | Rust |
-| 50 compressed WET files, 10 threads (one run, one Rust build) | 3.73 | 4.32 | Blood |
+| 1 compressed WET file, 25 brands (48 aliases), 1 thread | 0.445 | 0.439 | Near tie |
+| 1 uncompressed WET file, 2 brands (2 aliases) | 0.135 | 0.085 | Rust |
+| 1 uncompressed WET file, 25 brands (48 aliases) | 0.157 | 0.120 | Rust |
+| 1 uncompressed WET file, 200 brands (223 aliases) | 0.187 | 0.196 | Blood (algorithm) |
+| 10 compressed WET files, 25 brands (48 aliases), 10 threads | 0.698 | 0.551 | Rust |
+| 2,000 local `.md` files, 25 brands (48 aliases), 1 thread | 0.066 | 0.049 | Rust |
+| 2,000 local `.md` files, 25 brands (48 aliases), 10 threads | 0.026 | 0.021 | Rust |
 
-On the compressed file, Blood is 1.46x to 1.55x faster than Rust with `flate2`'s default `miniz_oxide` backend. Switching Rust to `zlib-rs` closes most or all of that gap, depending on the matcher. [BENCHMARKS.md](BENCHMARKS.md) has every build, range, hash and caveat.
+Cross-validation at scale (not a repeated timing benchmark): on the 50-file study slice (9.70 GB decompressed, 10 threads), a single run took 3.73s in Blood and 4.32s in Rust R2 `zlib-rs` with identical SHA-256 `49a3a878...` (Rust R1 `zlib-rs` was not run on the 50-file slice).
+
+On the compressed file, Blood is 1.46x to 1.56x faster than the three Rust builds using `flate2`'s default `miniz_oxide` backend. Switching Rust to `zlib-rs` closes most or all of that gap, depending on the matcher. [BENCHMARKS.md](BENCHMARKS.md) has every build, range, hash and caveat.
 
 ## December 2026 study
 
@@ -140,7 +148,8 @@ We scanned 50 WET files from `CC-MAIN-2026-51`, one from each of 50 crawl segmen
 | WooCommerce | 2,229 | 1,781 | 429.4 |
 | Salesforce | 1,651 | 1,378 | 318.0 |
 
-- **Stripe is overstated.** The bare word "stripe" audited at ~68% brand precision, because it is also a pattern and an apparel word. Counting only `stripe.com` gives 94 pages.
+- **Stripe is overstated.** In a manual audit of 25 random English matches from the first 5 WET files, 17/25 (~68%) referred to Stripe the payments company and 8/25 were apparel or pattern homonyms (e.g. "denim stripe", "wheel stripe kit"). Counting only `stripe.com` gives 94 pages.
+- **PayPal and Shopify include storefront and checkout boilerplate.** Their 5.4% and 4.6% mention rates reflect payment badges and "Powered by" footers across ecommerce sites, not purely editorial mentions (even after excluding `myshopify.com`).
 - **Rankings are steadier than rates.** Ranks across two halves of the sample correlate at Spearman rho = 0.9946, but PayPal's rate was 4,478.8 per 100k in one half and 6,253.3 in the other.
 
 Data: [`study/dec2026_study.json`](study/dec2026_study.json). File list: [`study/selected_CC-MAIN-2026-51_50_seed20261230.paths`](study/selected_CC-MAIN-2026-51_50_seed20261230.paths).
@@ -159,7 +168,7 @@ Data: [`study/dec2026_study.json`](study/dec2026_study.json). File list: [`study
 **The data**
 
 - Common Crawl WET files are a snapshot of visible text with no JavaScript rendering.
-- An estimated 75-80% of Tier-1 news publishers block `CCBot`, so major news coverage is underrepresented. That is an outside estimate, not something this repository measures.
+- A [BuzzStream study of top US and UK news sites](https://www.buzzstream.com/blog/publishers-block-ai-study/) found that 75% block `CCBot` in `robots.txt`, so major news coverage is underrepresented in Common Crawl.
 - A page that mentions you does not mean anyone is being shown your brand today.
 
 ## From open-web mentions to live answers

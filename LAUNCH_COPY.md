@@ -21,13 +21,13 @@ Hi HN, I'm the founder of Presscart. mention-gap scans Common Crawl WET files (o
 
 We wrote it in Blood v0.0.28 because we wanted to try the language on a real job: multi-member gzip, WARC framing, multi-pattern matching, hash maps and threads. To keep ourselves honest, we also wrote Rust and Python versions of the same spec and required byte-identical JSON from all of them before comparing times.
 
-Results on an M4 Max:
+Results on an M4 Max (Blood v0.0.28 vs Rust 1.87.0; note Rust 1.87.0 is from May 2025, and `std.compress.gzip` in Blood is pure Blood stdlib):
 
-- One compressed WET file, one thread: Blood took 0.445s. Rust with flate2's default miniz_oxide took 0.652s to 0.690s. Switching Rust to zlib-rs brought it to 0.439s with aho-corasick and 0.485s with the same trie we use in Blood. So Blood beats the Rust defaults, and roughly ties the best Rust build.
+- One compressed WET file (25 brands / 48 aliases), one thread: Blood took 0.445s. Rust with flate2's default miniz_oxide took 0.652s to 0.697s. Switching Rust to zlib-rs brought it to 0.439s with aho-corasick and 0.485s with the same trie we use in Blood. So Blood beats the Rust defaults, and roughly ties the best Rust build.
 
-- 200 patterns, uncompressed: Blood ran at 972 MB/s and Rust aho-corasick at 487 MB/s. The same trie in Rust ran at 926 MB/s, so that win is mostly the algorithm.
+- 200 brands (223 aliases), uncompressed: Blood ran at 972 MB/s and Rust aho-corasick at 487 MB/s. The same trie in Rust ran at 926 MB/s, so that win is mostly the algorithm.
 
-- 2 and 25 patterns, uncompressed: Rust aho-corasick wins clearly, 2,099 vs 1,346 MB/s and 1,495 vs 1,156 MB/s.
+- 2 brands (2 aliases) and 25 brands (48 aliases), uncompressed: Rust aho-corasick wins clearly, 2,099 vs 1,346 MB/s and 1,495 vs 1,156 MB/s.
 
 - 10 files on 10 threads: Rust with zlib-rs wins, 2,990 to 3,369 MB/s vs 2,657 MB/s.
 
@@ -39,9 +39,9 @@ Two things we learned from the data:
 
 - Brand rankings were very stable between two halves of the sample (Spearman rho = 0.9946). The rates were not: PayPal appeared on 4,479 pages per 100k in one half and 6,253 in the other. I would trust the order more than the exact numbers.
 
-- Exact matching has limits. "Stripe" audited at only ~68% precision, because stripes are also a pattern on clothes. Counting only "stripe.com" drops it from 3,904 pages to 94, so neither number is quite right.
+- Exact matching has limits. In a 25-snippet manual audit of English hits, "Stripe" was the payments company only 17/25 (~68%) of the time, because stripes are also a pattern on clothes. Counting only "stripe.com" drops it from 3,904 pages to 94, so neither number is quite right. Similarly, PayPal (5.4%) and Shopify (4.6%) reflect checkout badges and storefront footers as much as editorial mentions.
 
-Other limitations: HTML is scanned as raw bytes in v0.1, WET files have no JavaScript-rendered content, and many news sites block CCBot. A crawl also can't tell you what ChatGPT or Google AI Mode recommends today. Tracking that is what Presscart sells, but this tool works without it.
+Other limitations: HTML is scanned as raw bytes in v0.1, WET files have no JavaScript-rendered content, and 75% of top US/UK news sites block CCBot (per BuzzStream). A static crawl also cannot tell you what AI Assistants (ChatGPT, Claude, Perplexity, Gemini) recommend today, or what Google AI surfaces (Google AI Mode, AI Overviews) recommend today. Presscart offers a free daily tracker ($0/mo, 5 unbranded prompts daily on ChatGPT and Google AI Mode) for that side, and this open-source tool works completely standalone without it.
 
 Code, benchmarks and caveats: https://github.com/Presscart/mention-gap-blood
 Study: https://www.presscart.com/ai-index
@@ -78,11 +78,11 @@ Blood beats the Rust defaults and roughly ties the best Rust build.
 **3/7** (attach chart 2)
 
 ```text
-Uncompressed, the winner depends on how many patterns you search for.
+Uncompressed, the winner depends on how many aliases you search for.
 
-2 patterns: Rust aho-corasick 2,099 MB/s, Blood 1,346
-25: Rust 1,495, Blood 1,156
-200: Blood 972, Rust 487
+2 brands (2 aliases): Rust aho-corasick 2,099 MB/s, Blood 1,346
+25 brands (48 aliases): Rust 1,495, Blood 1,156
+200 brands (223 aliases): Blood 972, Rust 487
 
 Our trie ported to Rust hits 926 at 200. That win is mostly the algorithm.
 ```
@@ -127,9 +127,9 @@ Common Crawl is step 1: who the open web mentions.
 Step 2 is what buyers are told today, which no static crawl can show:
 
 AI Assistants: ChatGPT, Claude, Perplexity, Gemini
-Google AI surfaces: AI Mode, AI Overviews
+Google AI surfaces: Google AI Mode, AI Overviews
 
-We track that at https://www.presscart.com
+Track 5 unbranded prompts daily on ChatGPT and Google AI Mode free ($0/mo) at https://www.presscart.com
 ```
 
 ## Charts
@@ -146,13 +146,13 @@ Label every chart "Apple M4 Max, median wall time, byte-identical output" and st
 | Rust `aho-corasick` + `miniz_oxide` | 0.652 |
 | Rust trie + `miniz_oxide` | 0.690 |
 
-**Chart 2: pattern scaling, uncompressed, 1 thread (MB/s, higher is better)**
+**Chart 2: brand/alias scaling, uncompressed, 1 thread (MB/s, higher is better)**
 
-| Patterns | Blood trie | Rust trie | Rust `aho-corasick` |
-| ---: | ---: | ---: | ---: |
-| 2 | 1,346 | 1,284 | 2,099 |
-| 25 | 1,156 | 1,076 | 1,495 |
-| 200 | 972 | 926 | 487 |
+| Set | Blood trie | Rust trie | Rust `aho-corasick` |
+| --- | ---: | ---: | ---: |
+| 2 brands (2 aliases) | 1,346 | 1,284 | 2,099 |
+| 25 brands (48 aliases) | 1,156 | 1,076 | 1,495 |
+| 200 brands (223 aliases) | 972 | 926 | 487 |
 
 Rust figures are from the `zlib-rs` builds.
 

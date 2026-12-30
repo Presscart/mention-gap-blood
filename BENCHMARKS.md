@@ -6,14 +6,14 @@
 
 **Where Blood wins**
 
-- **One compressed WET file, against default Rust:** 1.46x to 1.55x faster than the two Rust builds using `flate2`'s default `miniz_oxide` backend.
+- **One compressed WET file, against default Rust:** 1.46x to 1.56x faster than the three Rust builds using `flate2`'s default `miniz_oxide` backend.
 - **The same file, same algorithm, faster Rust gzip:** 9% faster than the Rust trie with `zlib-rs`.
-- **200 patterns, uncompressed:** 2.0x faster than Rust `aho-corasick`. The Rust version of the same trie is only 5% behind Blood, so this win comes mainly from the algorithm, not the language.
+- **200 brands (223 aliases), uncompressed:** 2.0x faster than Rust `aho-corasick`. The Rust version of the same trie is only 5% behind Blood, so this win comes mainly from the algorithm, not the language.
 
 **Where Rust wins**
 
 - **One compressed WET file, best Rust build:** `aho-corasick` with `zlib-rs` had a 1% faster median than Blood. The ranges overlap, so we call it a near tie.
-- **2 and 25 patterns, uncompressed:** Rust `aho-corasick` is about 1.6x and 1.3x faster.
+- **2 brands (2 aliases) and 25 brands (48 aliases), uncompressed:** Rust `aho-corasick` is about 1.6x and 1.3x faster.
 - **10 files on 10 threads:** the `zlib-rs` builds have 13% (trie) and 27% (`aho-corasick`) higher throughput.
 - **2,000 small local files:** every Rust build is faster, by 14% to 35% on one thread and 18% to 23% on 10 threads.
 
@@ -25,7 +25,7 @@ Blood's binary is the smallest of the native builds. Its peak memory is the high
 | --- | --- |
 | Machine | Apple M4 Max, 14 cores (10 performance), 36 GB RAM |
 | OS | macOS arm64 (Darwin 25.6.0) |
-| Blood | `blood 0.0.28`, `--release --opt 3 --lto thin` |
+| Blood | `blood 0.0.28` ([blood-lang.org](https://blood-lang.org)), `--release --opt 3 --lto thin` |
 | Rust | `rustc 1.87.0 (17067e9ac 2025-05-09)`, `opt-level = 3`, `lto = "thin"`, `codegen-units = 1` |
 | Python | Python 3.14.2 |
 | Rust crates | `aho-corasick` 1.1.5, `flate2` 1.2.0, `miniz_oxide` 0.9.1, `zlib-rs` 0.6.10, `rayon` 1.12.0, `serde_json` 1.0.158 |
@@ -36,7 +36,7 @@ This Rust toolchain dates from May 2025. A newer one may give different results.
 
 | Name | Matcher | Gzip | Binary (KiB) |
 | --- | --- | --- | ---: |
-| Blood | Trie, started at word starts | Blood standard library | 747.8 |
+| Blood | Trie, started at word starts | Blood standard library (pure Blood; `ffi` only for POSIX `fd` reads) | 747.8 |
 | Rust R2 `zlib-rs` | Same trie design | `flate2` with `zlib-rs` | 858.3 |
 | Rust R1 `zlib-rs` | `aho-corasick`, overlapping search | `flate2` with `zlib-rs` | 1059.3 |
 | Rust R2 `miniz_oxide` | Same trie design | `flate2` default | 857.7 |
@@ -52,10 +52,10 @@ Implementations are only comparable if they do the same work, so all of them mus
 
 | Workload | SHA-256 of the JSON output |
 | --- | --- |
-| 1 WET file, compressed | `163c7ad514c0d46cddb9cb7163c2119804c7dd76c1b9fb8468625ee068339dd0` |
-| 1 WET file, uncompressed, 25 patterns | `163c7ad514c0d46cddb9cb7163c2119804c7dd76c1b9fb8468625ee068339dd0` |
-| 1 WET file, uncompressed, 2 patterns | `e54b7efa26fed5a86fa47a0f283887f59da634a43eab73b00961312597e0f0f1` |
-| 1 WET file, uncompressed, 200 patterns | `e345640cdf794a7c1dbc564982118bd0509c218e97ea880a5429b5202a1581e8` |
+| 1 WET file, compressed, 25 brands (48 aliases) | `163c7ad514c0d46cddb9cb7163c2119804c7dd76c1b9fb8468625ee068339dd0` |
+| 1 WET file, uncompressed, 25 brands (48 aliases) | `163c7ad514c0d46cddb9cb7163c2119804c7dd76c1b9fb8468625ee068339dd0` |
+| 1 WET file, uncompressed, 2 brands (2 aliases) | `e54b7efa26fed5a86fa47a0f283887f59da634a43eab73b00961312597e0f0f1` |
+| 1 WET file, uncompressed, 200 brands (223 aliases) | `e345640cdf794a7c1dbc564982118bd0509c218e97ea880a5429b5202a1581e8` |
 | 10 WET files, compressed | `4fd818e7efb979889e816df571aee92a8e0607c84878987184407d70746fb388` |
 | 2,000 local `.md` files, 1 and 10 threads | `1861371594e3eb8c3c1a360bf13e148eed486c7550c93980e24552cbc945d1a6` |
 | 50-file study | `49a3a878d904df3748d8c3b754ef4b19e3eaff0df95c37af26378707bff061de` |
@@ -80,7 +80,7 @@ Times are wall-clock seconds. MB/s is decompressed data in decimal megabytes, ba
 | Rust R2-checked | 7 | 0.696913 | 0.691965 | 0.699318 | 260.39 | 5.55 | 1.56x |
 | Python 3 | 2 | 33.039129 | 32.990389 | 33.087869 | 5.49 | 26.13 | 74.17x |
 
-### 2. The same file uncompressed, 25 patterns, 1 thread
+### 2. The same file uncompressed, 25 brands (48 aliases), 1 thread
 
 | Implementation | Runs | Median | Min | Max | MB/s | RSS (MiB) | vs Blood |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -94,7 +94,7 @@ Times are wall-clock seconds. MB/s is decompressed data in decimal megabytes, ba
 
 The gzip backend is not used here. Differences between the `zlib-rs` and `miniz_oxide` rows show how much two builds of the same code can vary.
 
-### 3. The same file uncompressed, 2 patterns, 1 thread
+### 3. The same file uncompressed, 2 brands (2 aliases), 1 thread
 
 9,691 records scanned.
 
@@ -107,7 +107,7 @@ The gzip backend is not used here. Differences between the `zlib-rs` and `miniz_
 | Rust R2-checked | 5 | 0.14187 | 0.141557 | 0.144388 | 1279.15 | 4.78 | 1.05x |
 | Rust R2 `miniz_oxide` | 5 | 0.143866 | 0.142474 | 0.150778 | 1261.4 | 4.83 | 1.07x |
 
-### 4. The same file uncompressed, 200 patterns, 1 thread
+### 4. The same file uncompressed, 200 brands (223 aliases), 1 thread
 
 9,686 records scanned.
 
@@ -177,7 +177,7 @@ Treat this as a correctness check at scale more than a speed result. It is one r
 We have not profiled these runs. The measurements narrow down the causes, but the explanations below are our reading of the code and data.
 
 - **Gzip decides the compressed result.** Changing only the backend from `miniz_oxide` to `zlib-rs` takes the Rust trie from 0.690136 s to 0.484705 s. Blood's lead over default Rust is therefore mostly a faster decompressor, and a Rust user can get most of it back with one feature flag.
-- **Pattern count decides the matcher result.** From 2 to 25 to 200 patterns, Rust `aho-corasick` with `zlib-rs` goes from 2099.29 to 1495.38 to 487.21 MB/s. Blood goes from 1346.28 to 1156.24 to 972.46 MB/s.
+- **Pattern count decides the matcher result.** From 2 aliases (2 brands) to 48 aliases (25 brands) to 223 aliases (200 brands), Rust `aho-corasick` with `zlib-rs` goes from 2099.29 to 1495.38 to 487.21 MB/s. Blood goes from 1346.28 to 1156.24 to 972.46 MB/s.
 - **Why the trie holds up.** Both tries read every byte to find word starts, but only look up a pattern at a word start. Most words fail within a few bytes, however many patterns are loaded.
 - **Why `aho-corasick` slows down.** With few patterns, it can use SIMD prefilters to skip text. With many patterns and an overlapping search, that advantage goes away. The crate also picks its automaton type automatically, and may choose a slower, more compact one for large sets. We used the default and did not test forcing a DFA.
 - **Overlapping search is required.** The specification counts every valid match, so R1 cannot use the crate's faster non-overlapping modes. R1 also copies each page containing tabs or line breaks to normalize whitespace first. A better-tuned R1 may be possible.
@@ -188,6 +188,8 @@ We have not profiled these runs. The measurements narrow down the causes, but th
 Run everything from the repository root.
 
 ### Build
+
+Install Blood (`curl -fsSL https://blood-lang.org/install.sh | sh`) and build all binaries:
 
 ```sh
 blood build --release --opt 3 --lto thin -o mention-gap
@@ -225,6 +227,7 @@ python3 bench/run_bench.py \
   --r2-checked bench/rust/target/release-checked/mention-gap-r2 \
   --python bench/python/mention_gap.py \
   --brands-file study/brands_dec2026.json \
+  --lang eng \
   --inputs cc-sample/study50/wet-000.warc.wet.gz \
   --threads 1 --runs 7 --out-dir bench/results/repro-miniz
 
@@ -234,16 +237,16 @@ python3 bench/run_bench.py \
   --r2 bench/rust/target/zlib/release/mention-gap-r2 \
   --python bench/python/mention_gap.py \
   --brands-file study/brands_dec2026.json \
+  --lang eng \
   --inputs cc-sample/study50/wet-000.warc.wet.gz \
   --threads 1 --runs 7 --out-dir bench/results/repro-zlib
 ```
 
-For the uncompressed test, run `gunzip -c` on the file and pass the result to `--inputs`. For the batch test, pass 10 files with `--threads 10`. For local files, pass a folder.
+For the uncompressed test, run `gunzip -c` on `crawl-data/CC-MAIN-2026-51/segments/1796106874220.62/wet/CC-MAIN-20261201074856-20261201104856-00000.warc.wet.gz` and pass the result to `--inputs` with `--brands-file bench/fixtures/brands_2.json`, `study/brands_dec2026.json`, or `bench/fixtures/brands_200.json`. For the 10-file batch test, pass `wet-000.warc.wet.gz` through `wet-009.warc.wet.gz` from `study/selected_CC-MAIN-2026-51_50_seed20261230.paths` with `--threads 10 --lang eng`. For the local folder test, extract the first 2,000 English `conversion` records (201 to 49,999 bytes) from that same first WET file as `.md` files and pass the folder with `--lang any`.
 
-### What you cannot reproduce exactly yet
+### Reproducibility notes
 
-- **The harness does not match the published table one for one.** `bench/run_bench.py` has no `--lang` option, so it scans every language. The published WET runs scanned 9,686 of 22,400 records, which is consistent with an English filter. Expect different hashes and times.
-- **Some inputs are not identified in the repository:** which WET files were used for the 1-file and 10-file tests, the 2-pattern and 200-pattern brand files, and the 2,000 Markdown pages. The 50-file study is fully specified.
+- **Binary sizes in `m4max_bench.json`:** `binary_kb` in `m4max_bench.json` uses binary KiB (`bytes / 1024`: 747.8 KiB for Blood = 765,752 bytes). `bench/run_bench.py` reports decimal KB (`bytes / 1000`).
 - **Local folder hashes depend on the path you pass,** because file paths appear in the report.
 - **This is one laptop.** We have no Linux or x86 results.
 
