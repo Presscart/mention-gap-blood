@@ -1,0 +1,172 @@
+# mention-gap
+
+`mention-gap` finds the pages and sites that mention your competitors but never mention you.
+
+It is a streaming scanner for Common Crawl WET archives and local crawl folders, written in **Blood** (`blood-lang` v0.0.28). It uses no third-party packages and builds to a 748 KiB native binary on macOS arm64. Built by [Presscart](https://www.presscart.com/ai-index).
+
+## Two uses
+
+**1. Scan Common Crawl.** Point it at `*.warc.wet.gz` files. It streams multi-member gzip natively, with no unpacking step. On an Apple M4 Max it processes 407 MB/s of decompressed text on one thread, and 2.66 GB/s on 10 threads across 10 files.
+
+**2. Scan a crawl you already saved.** Point it at a folder of `.md`, `.txt`, `.html` or `.htm` files from Firecrawl, Screaming Frog, wget or similar. On the same laptop it scans 77,060 Markdown pages/s with 10 threads.
+
+v0.1 scans HTML as raw bytes. It does not strip tags or decode entities, so a brand name inside a URL, attribute or script counts as a mention. Use Markdown or text exports when you need visible text only.
+
+## Quickstart
+
+Build with Blood v0.0.28:
+
+```sh
+blood build --release --opt 3 --lto thin -o mention-gap
+```
+
+Fetch one Common Crawl WET file and scan its English pages:
+
+```sh
+scripts/fetch_cc_sample.sh 1
+
+./mention-gap \
+  --brand 'Stripe=stripe|stripe.com' \
+  --competitors 'PayPal=paypal|paypal.com,Adyen=adyen|adyen.com' \
+  --lang eng --format md \
+  cc-sample/wet-*.warc.wet.gz
+```
+
+The script's arguments are `[COUNT] [SEED] [OUT_DIR]`. The defaults are 20 files, seed `20261230` and `./cc-sample`.
+
+Scan a local crawl folder:
+
+```sh
+./mention-gap --brand Stripe --competitors 'PayPal,Adyen' --threads 10 --format md ./my-crawl
+```
+
+Use a brands file for larger sets, and write both report formats:
+
+```sh
+./mention-gap --brands-file study/brands_dec2026.json \
+  --lang eng --threads 10 \
+  --out-json report.json --out-md report.md \
+  cc-sample/wet-*.warc.wet.gz
+```
+
+A brands file looks like this:
+
+```json
+{
+  "focal_brand": "Stripe",
+  "brands": [
+    {
+      "name": "Stripe",
+      "aliases": [
+        { "pattern": "stripe", "case_sensitive": false },
+        { "pattern": "stripe.com", "case_sensitive": false }
+      ],
+      "owned_domains": ["stripe.com", "stripe.dev"]
+    },
+    {
+      "name": "Adyen",
+      "aliases": [{ "pattern": "adyen", "case_sensitive": false }],
+      "owned_domains": ["adyen.com"]
+    }
+  ]
+}
+```
+
+### Options
+
+| Option | Purpose |
+| --- | --- |
+| `--brand <SPEC>` | Your brand, as `Name` or `Name=alias1\|alias2`. The first one is the focal brand. |
+| `--competitor <SPEC>` | One competitor, same format. Repeatable. |
+| `--competitors <CSV>` | Several competitors, separated by commas. |
+| `--brands-file <PATH>` | JSON config with aliases, case sensitivity and owned domains. |
+| `--lang <CODE>` | Keep WET records whose primary language matches, such as `eng`. Default `any`. |
+| `--exclude-domain <HOST>` | Skip an extra domain and its subdomains. Repeatable. |
+| `--include-self` | Keep pages on the brands' own domains. |
+| `--min-competitors <N>` | Minimum distinct competitors for a host to be listed. Default 1. |
+| `--top <N>` | Maximum gap hosts to list. Default 50. |
+| `--threads <N>` | Worker threads, one file per worker. Default 1. |
+| `--out-json <PATH>`, `--out-md <PATH>` | Write reports to files instead of stdout. |
+| `--format <json\|md>` | Stdout format. Default `json`. |
+
+Use `-` to read a WET stream from stdin. Exit codes are 0 for success, 1 for input errors and 2 for configuration errors.
+
+## What it reports
+
+- **Gap page:** mentions at least one competitor and not your brand.
+- **Gap host:** has at least one competitor mention and no mention of your brand on any scanned page. In folder mode, each file counts as its own host.
+- **Co-mention page:** mentions your brand and at least one competitor.
+- **Per brand:** pages, unique hosts and total occurrences.
+
+## Matching rules
+
+[SPEC.md](SPEC.md) is the full specification. In short:
+
+- **Word boundaries:** word bytes are `[A-Za-z0-9_]`. A match cannot have a word byte directly before or after it.
+- **Unicode punctuation:** bytes `>= 0x80` are not word bytes, so `Stripe` matches in `Stripe’s`.
+- **Aliases:** each must start and end with a word byte. Punctuation and spaces inside are fine (`stripe.com`, `AT&T`). Matching ignores ASCII case unless you set `case_sensitive`.
+- **Matching engine:** a trie that starts only at the beginning of a word. Overlapping aliases are all found.
+- **Page counts:** several aliases of one brand on a page count as one page for that brand.
+- **Owned domains:** excluded by default, on label boundaries. `stripe.com` excludes `docs.stripe.com` but not `notstripe.com`. With `--brand` and `--competitors`, owned domains come only from aliases that are domains, so pass `stripe.com` as an alias or use a brands file.
+- **Gzip:** detected from the first two bytes, not the filename.
+- **Deterministic output:** the same input gives byte-identical JSON at any thread count.
+
+## Benchmarks
+
+Apple M4 Max, median wall time in seconds. Every implementation had to produce byte-identical JSON. "Fastest Rust" is the best of five Rust builds, except in the last row.
+
+| Workload | Blood | Fastest Rust | Result |
+| --- | ---: | ---: | --- |
+| 1 compressed WET file, 1 thread | 0.445 | 0.439 | Near tie |
+| 1 uncompressed WET file, 2 patterns | 0.135 | 0.085 | Rust |
+| 1 uncompressed WET file, 25 patterns | 0.157 | 0.120 | Rust |
+| 1 uncompressed WET file, 200 patterns | 0.187 | 0.196 | Blood |
+| 10 compressed WET files, 10 threads | 0.698 | 0.551 | Rust |
+| 2,000 local `.md` files, 1 thread | 0.066 | 0.049 | Rust |
+| 2,000 local `.md` files, 10 threads | 0.026 | 0.021 | Rust |
+| 50 compressed WET files, 10 threads (one run, one Rust build) | 3.73 | 4.32 | Blood |
+
+On the compressed file, Blood is 1.46x to 1.55x faster than Rust with `flate2`'s default `miniz_oxide` backend. Switching Rust to `zlib-rs` closes most or all of that gap, depending on the matcher. [BENCHMARKS.md](BENCHMARKS.md) has every build, range, hash and caveat.
+
+## December 2026 study
+
+We scanned 50 WET files from `CC-MAIN-2026-51`, one from each of 50 crawl segments: 1,152,789 records, of which 519,101 were English pages kept for the study. Read it at [presscart.com/ai-index](https://www.presscart.com/ai-index).
+
+| Brand | Pages | Unique hosts | Pages per 100k |
+| --- | ---: | ---: | ---: |
+| PayPal | 27,947 | 23,842 | 5,383.7 |
+| Shopify | 23,890 | 20,655 | 4,602.2 |
+| Stripe (see note) | 3,904 | 3,428 | 752.1 |
+| WooCommerce | 2,229 | 1,781 | 429.4 |
+| Salesforce | 1,651 | 1,378 | 318.0 |
+
+- **Stripe is overstated.** The bare word "stripe" audited at ~68% brand precision, because it is also a pattern and an apparel word. Counting only `stripe.com` gives 94 pages.
+- **Rankings are steadier than rates.** Ranks across two halves of the sample correlate at Spearman rho = 0.9946, but PayPal's rate was 4,478.8 per 100k in one half and 6,253.3 in the other.
+
+Data: [`study/dec2026_study.json`](study/dec2026_study.json). File list: [`study/selected_CC-MAIN-2026-51_50_seed20261230.paths`](study/selected_CC-MAIN-2026-51_50_seed20261230.paths).
+
+## Limitations
+
+**The tool (v0.1)**
+
+- HTML is scanned as raw bytes, as described above.
+- Matching is by exact alias. It cannot tell Stripe the company from a stripe on a shirt.
+- Exact duplicate pages are counted in the report but not removed.
+- Threads work per file, so a single WET file always uses one thread.
+- Folder mode reads only `.md`, `.txt`, `.html` and `.htm`, and does not follow symlinks. Pass the folder: a single file path is read as a WET archive.
+- `--lang` applies to WET records, not local files.
+
+**The data**
+
+- Common Crawl WET files are a snapshot of visible text with no JavaScript rendering.
+- An estimated 75-80% of Tier-1 news publishers block `CCBot`, so major news coverage is underrepresented. That is an outside estimate, not something this repository measures.
+- A page that mentions you does not mean anyone is being shown your brand today.
+
+## From open-web mentions to live answers
+
+A static crawl cannot show what these recommend today:
+
+- **AI Assistants:** ChatGPT, Claude, Perplexity, Gemini
+- **Google AI surfaces:** Google AI Mode, AI Overviews
+
+For that, [Presscart](https://www.presscart.com) has a free daily brand visibility tracker: $0/mo, 5 unbranded buyer prompts daily, no credit card.

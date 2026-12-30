@@ -1,0 +1,292 @@
+namespace mention_gap
+
+priv fn make_brand(name: str, pat: str, cs: bool = false) -> BrandSpec {
+    BrandSpec {
+        name: name.clone(),
+        aliases: [AliasSpec { pattern: pat.clone(), case_sensitive: cs }],
+        owned_domains: [],
+    }
+}
+
+priv fn scan_text(trie: Trie, text: str) -> (Vec<u8>, Vec<u64>) {
+    let hits: Vec<u8> = Vec.filled(trie.brand_count, 0u8)
+    let occs: Vec<u64> = Vec.filled(trie.brand_count, 0u64)
+    let b: [u8] = text
+    let _ = trie.scan(b, mut hits.slice_mut(0, trie.brand_count), mut occs.slice_mut(0, trie.brand_count))
+    (hits, occs)
+}
+
+test "word boundary and curly apostrophe UTF-8 matching" {
+    let brands = [
+        make_brand("Stripe", "stripe"),
+        make_brand("StripeDomain", "stripe.com"),
+        make_brand("GoogleAnalytics", "Google Analytics"),
+    ]
+    let trie = Trie.build(brands)?
+
+    // Curly apostrophe E2 80 99 is >= 0x80 (non-word), so Stripe’s matches Stripe.
+    let curly = std.bytes.Bytes.new()
+    curly.push_str("Stripe")
+    curly.push_byte(0xe2u8)
+    curly.push_byte(0x80u8)
+    curly.push_byte(0x99u8)
+    curly.push_str("s checkout is fast")
+    let hits1: Vec<u8> = Vec.filled(3u64, 0u8)
+    let occs1: Vec<u64> = Vec.filled(3u64, 0u64)
+    let any1 = trie.scan(curly.view_of(), mut hits1.slice_mut(0, 3), mut occs1.slice_mut(0, 3))
+    assert any1
+    assert hits1[0] == 1u8
+    assert occs1[0] == 1u64
+
+    // Substring non-matches: striped, pinstripe, stripes, mystripe.com
+    let r2 = scan_text(trie, "striped pinstripe stripes mystripe.com")
+    assert r2.0[0] == 0u8
+    assert r2.0[1] == 0u8
+
+    // Domain alias stripe.com must NOT match stripe.community
+    let r2b = scan_text(trie, "stripe.community")
+    assert r2b.0[1] == 0u8
+
+    // Subdomain matches stripe.com on dot boundary ('.' is non-word)
+    let r3 = scan_text(trie, "Visit dashboard.stripe.com today")
+    assert r3.0[0] == 1u8
+    assert r3.0[1] == 1u8
+
+    // Multi-word whitespace class (\n, \t, \r fold to space)
+    let r4 = scan_text(trie, "We switched to Google\nAnalytics and Google\tAnalytics")
+    assert r4.0[2] == 1u8
+    assert r4.1[2] == 2u64
+}
+
+test "overlapping word boundary candidates do not drop matches" {
+    let brands = [
+        make_brand("RedHat", "Red Hat"),
+        make_brand("Hatch", "Hatch"),
+    ]
+    let trie = Trie.build(brands)?
+    let r = scan_text(trie, "bored hatch")
+    assert r.0[0] == 0u8
+    assert r.0[1] == 1u8
+    assert r.1[1] == 1u64
+
+    let brands2 = [
+        make_brand("A", "foo bar"),
+        make_brand("B", "bar baz"),
+    ]
+    let trie2 = Trie.build(brands2)?
+    let r2 = scan_text(trie2, "foo bar baz")
+    assert r2.0[0] == 1u8
+    assert r2.0[1] == 1u8
+}
+
+test "case sensitive alias verification" {
+    let brands = [
+        make_brand("ExactCase", "Linear", true),
+        make_brand("AnyCase", "stripe", false),
+    ]
+    let trie = Trie.build(brands)?
+    let r1 = scan_text(trie, "linear algebra and STRIPE")
+    assert r1.0[0] == 0u8
+    assert r1.0[1] == 1u8
+
+    let r2 = scan_text(trie, "Linear issue tracker")
+    assert r2.0[0] == 1u8
+    assert r2.1[0] == 1u64
+}
+
+test "rejects patterns starting or ending with non-word byte" {
+    let bad1 = [make_brand("DotNet", ".NET")]
+    assert (try Trie.build(bad1)).is_err()
+    let bad2 = [make_brand("Cpp", "C++")]
+    assert (try Trie.build(bad2)).is_err()
+    let bad3 = [make_brand("Yahoo", "Yahoo!")]
+    assert (try Trie.build(bad3)).is_err()
+    // Interior punctuation is allowed
+    let good = [make_brand("ATT", "AT&T")]
+    assert (try Trie.build(good)).is_ok()
+}
+
+test "host normalization and label boundary exclusion" {
+    let u1: [u8] = "HTTPS://user:pass@WWW.Example.COM.:8443/path?x=1"
+    assert normalize_host_from_uri(u1) == .Some("example.com")
+
+    let u2: [u8] = "http://[::1]/test"
+    assert normalize_host_from_uri(u2) == .None
+
+    let u3: [u8] = "ftp://example.com/file"
+    assert normalize_host_from_uri(u3) == .None
+
+    let u4: [u8] = "https://bad..host.com/"
+    assert normalize_host_from_uri(u4) == .None
+
+    assert domain_matches("stripe.com", "stripe.com")
+    assert domain_matches("docs.stripe.com", "stripe.com")
+    assert !domain_matches("notstripe.com", "stripe.com")
+    assert !domain_matches("stripe.community", "stripe.com")
+}
+
+priv fn make_warc_record(wtype: str, uri: str, lang: str, body: str) -> str {
+    let blen = body.len()
+    let out = std.bytes.Bytes.new()
+    out.push_str("WARC/1.0\r\n")
+    out.push_str("WARC-Type: ")
+    out.push_str(wtype)
+    out.push_str("\r\n")
+    if !uri.is_empty() {
+        out.push_str("WARC-Target-URI: ")
+        out.push_str(uri)
+        out.push_str("\r\n")
+    }
+    if !lang.is_empty() {
+        out.push_str("WARC-Identified-Content-Language: ")
+        out.push_str(lang)
+        out.push_str("\r\n")
+    }
+    out.push_str("Content-Length: ")
+    out.push_u64(blen)
+    out.push_str("\r\n\r\n")
+    out.push_str(body)
+    out.push_str("\r\n\r\n")
+    out.into_str_lossy()
+}
+
+test "warc framer chunking invariance and fake embedded record" {
+    let fake_body = "Intro text\r\nWARC/1.0\r\nWARC-Type: conversion\r\nContent-Length: 5\r\n\r\nhello\r\n\r\nStripe review"
+    let stream_str = ""
+    stream_str.push(make_warc_record("warcinfo", "", "", "isPartOf: CC-MAIN-2026-51\r\n"))
+    stream_str.push(make_warc_record("conversion", "https://blog.example.com/a", "eng,fra", fake_body))
+    stream_str.push(make_warc_record("conversion", "https://empty.example.com/", "eng", ""))
+    let raw: [u8] = stream_str
+
+    let chunk_sizes: Vec<u64> = [1, 2, 7, 63, 4095, 65535]
+    for cs in chunk_sizes {
+        let framer = WarcFramer.new()
+        let count: u64 = 0
+        let total_payload_bytes: u64 = 0
+        let saw_fake_body = false
+        let pos: u64 = 0
+        while pos < raw.len() {
+            let end = if pos + cs < raw.len() { pos + cs } else { raw.len() }
+            framer.feed(raw[pos..end]) { rec =>
+                count += 1
+                total_payload_bytes += rec.7.len()
+                if count == 2 && rec.7.len() == fake_body.len() {
+                    saw_fake_body = true
+                }
+            }?
+            pos = end
+        }
+        framer.finish()?
+        assert count == 3u64
+        assert saw_fake_body
+        assert total_payload_bytes == 27u64 + fake_body.len()
+    }
+}
+
+test "warc framer rejects hostile 20-digit content-length and truncated EOF" {
+    let hostile: [u8] = "WARC/1.0\r\nWARC-Type: conversion\r\nContent-Length: 99999999999999999999\r\n\r\nabc\r\n\r\n"
+    let f1 = WarcFramer.new()
+    let r1 = try f1.feed(hostile) { _ => () }
+    assert r1.is_err()
+
+    let trunc: [u8] = "WARC/1.0\r\nWARC-Type: conversion\r\nContent-Length: 100\r\n\r\nshort"
+    let f2 = WarcFramer.new()
+    let r2 = try {
+        f2.feed(trunc) { _ => () }?
+        f2.finish()?
+    }
+    assert r2.is_err()
+
+    // H1: mixed terminators \r\n\n and \n\r\n must be rejected
+    let mixed1: [u8] = "WARC/1.0\r\nWARC-Type: conversion\r\nContent-Length: 2\r\n\r\nhi\r\n\n"
+    let f3 = WarcFramer.new()
+    let r3 = try {
+        f3.feed(mixed1) { _ => () }?
+        f3.finish()?
+    }
+    assert r3.is_err()
+
+    let mixed2: [u8] = "WARC/1.0\r\nWARC-Type: conversion\r\nContent-Length: 2\r\n\r\nhi\n\r\n"
+    let f4 = WarcFramer.new()
+    let r4 = try {
+        f4.feed(mixed2) { _ => () }?
+        f4.finish()?
+    }
+    assert r4.is_err()
+
+    // M3: bare CR before EOF or record must be rejected
+    let bare_cr: [u8] = "\r"
+    let f5 = WarcFramer.new()
+    let r5 = try {
+        f5.feed(bare_cr) { _ => () }?
+        f5.finish()?
+    }
+    assert r5.is_err()
+}
+
+test "cli rejects empty alias segments and preserves distinct alias counting" {
+    provide { std.sys.Host } {
+        let bad_args = ["--brand", "Test=Stripe||Adyen", "-"]
+        assert (try parse_cli(bad_args)).is_err()
+        let bad_args2 = ["--brand", "Test=Stripe|", "-"]
+        assert (try parse_cli(bad_args2)).is_err()
+
+        let ok_args = ["--brand", "Stripe=Stripe|stripe", "-"]
+        let cfg = parse_cli(ok_args)?
+        let trie = Trie.build(cfg.brands.view_of())?
+        let r = scan_text(trie, "Stripe")
+        assert r.1[0] == 2u64
+    }
+}
+
+test "multi-member gzip and framing end-to-end" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("mgap")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let rec1 = make_warc_record("warcinfo", "", "", "info")
+        let rec2 = make_warc_record("conversion", "https://review.example.com/1", "eng", "We love Shopify and HubSpot.")
+        let rec3 = make_warc_record("conversion", "https://docs.stripe.com/api", "eng", "Stripe API docs mentioning Shopify")
+        let rec4 = make_warc_record("conversion", "https://notstripe.com/post", "eng", "Stripe and Shopify compared")
+
+        let b1: [u8] = rec1
+        let b2: [u8] = rec2
+        let b3: [u8] = rec3
+        let b4: [u8] = rec4
+        let gz_all = std.bytes.Bytes.new()
+        gz_all.push_bytes(std.compress.gzip.compress(b1).view_of())
+        gz_all.push_bytes(std.compress.gzip.compress(b2).view_of())
+        gz_all.push_bytes(std.compress.gzip.compress(b3).view_of())
+        gz_all.push_bytes(std.compress.gzip.compress(b4).view_of())
+
+        let p = std.path.join(td.path(), "multi.warc.wet.gz")
+        std.sys.Fs.write_atomic(p, gz_all.view_of())?
+
+        let cli_args = [
+            "--brand", "Stripe=stripe|stripe.com",
+            "--competitor", "Shopify=shopify|shopify.com",
+            "--competitor", "HubSpot=hubspot|hubspot.com",
+            "--lang", "eng",
+            p,
+        ]
+        let cfg = parse_cli(cli_args)?
+        let trie = Trie.build(cfg.brands.view_of())?
+        let rep = run_scan(cfg, trie)?
+
+        assert rep.errors.is_empty()
+        assert rep.records_total == 4u64
+        assert rep.skipped.warcinfo == 1u64
+        // docs.stripe.com excluded, notstripe.com survives!
+        assert rep.skipped.owned_domain == 1u64
+        assert rep.records_scanned == 2u64
+        assert rep.brands[0].pages == 1u64
+        assert rep.brands[1].pages == 2u64
+        assert rep.brands[2].pages == 1u64
+        assert rep.gap_pages == 1u64
+        assert rep.gap_unique_hosts == 1u64
+        assert rep.co_mention_pages == 1u64
+        assert rep.top_gap_hosts.len() == 1u64
+        assert rep.top_gap_hosts[0].host == "review.example.com"
+        assert rep.top_gap_hosts[0].competitor_count == 2u64
+    }
+}

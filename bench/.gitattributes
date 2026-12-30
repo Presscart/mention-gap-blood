@@ -1,0 +1,2 @@
+fixtures/*.warc.wet -text
+fixtures/expected.json text eol=lf

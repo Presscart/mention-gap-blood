@@ -1,0 +1,238 @@
+namespace mention_gap
+
+@derive(Copy, Eq)
+pub struct TermEntry {
+    pub brand_idx: u32
+    pub case_sensitive: bool
+    pub pat_off: u32
+    pub pat_len: u32
+}
+
+pub struct Trie {
+    pub trans: Vec<u32>
+    pub term_start: Vec<u32>
+    pub term_len: Vec<u32>
+    pub terms: Vec<TermEntry>
+    pub pat_bytes: Vec<u8>
+    pub brand_count: u64
+}
+
+@inline(always)
+pub fn is_word_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+@inline(always)
+pub fn fold_ws_byte(b: u8) -> u8 {
+    if b == '\t' || b == '\n' || b == '\r' { ' ' } else { b }
+}
+
+@inline(always)
+pub fn fold_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32
+    } else if b == '\t' || b == '\n' || b == '\r' {
+        ' '
+    } else {
+        b
+    }
+}
+
+@derive(Copy)
+priv struct RawTerm {
+    state: u32
+    entry: TermEntry
+}
+
+pub fn Trie.build(brands: [BrandSpec]) -> Trie fails { ConfigError } {
+    // State 0 is root. Flat transition table: state * 256 + byte -> next_state (0 = none).
+    let trans: Vec<u32> = Vec.filled(256u64, 0u32)
+    let num_states: u64 = 1
+    let pat_bytes: Vec<u8> = []
+    let raw_terms: Vec<RawTerm> = []
+
+    for bi in 0u64..brands.len() {
+        let brand = brands[bi]
+        // Deduplicate identical (folded_ws_pattern, case_sensitive) within same brand.
+        let seen_ci: Vec<str> = []
+        let seen_cs: Vec<str> = []
+        for ai in 0u64..brand.aliases.len() {
+            let alias = brand.aliases[ai]
+            let pb: [u8] = alias.pattern
+            let plen = pb.len()
+            if plen == 0 {
+                fail ConfigError { message: "empty alias pattern in brand '${brand.name}'" }
+            }
+            if !is_word_byte(pb[0]) || !is_word_byte(pb[plen - 1]) {
+                fail ConfigError { message: "alias '${alias.pattern}' in brand '${brand.name}' must start and end with ASCII word byte [A-Za-z0-9_]" }
+            }
+            // Deduplicate identical raw (pattern, case_sensitive) within same brand.
+            if alias.case_sensitive {
+                if seen_cs.contains(alias.pattern) { continue }
+                seen_cs.push(alias.pattern.clone())
+            } else {
+                if seen_ci.contains(alias.pattern) { continue }
+                seen_ci.push(alias.pattern.clone())
+            }
+
+            // Normalize whitespace in pattern for trie & exact-case check.
+            let norm_ws = std.bytes.Bytes.with_capacity(plen)
+            let norm_lc = std.bytes.Bytes.with_capacity(plen)
+            for k in 0u64..plen {
+                norm_ws.push_byte(fold_ws_byte(pb[k]))
+                norm_lc.push_byte(fold_byte(pb[k]))
+            }
+
+            let lc_slice = norm_lc.view_of()
+            let cur: u64 = 0
+            for k in 0u64..plen {
+                let c = lc_slice[k].to_u64()
+                let idx = cur * 256 + c
+                let nxt = trans[idx].to_u64()
+                if nxt == 0 {
+                    let new_state = num_states
+                    num_states += 1
+                    trans[idx] = new_state.to_u32()
+                    for _ in 0u64..256u64 {
+                        trans.push(0u32)
+                    }
+                    cur = new_state
+                } else {
+                    cur = nxt
+                }
+            }
+
+            let pat_off = pat_bytes.len().to_u32()
+            let ws_slice = norm_ws.view_of()
+            for k in 0u64..plen {
+                pat_bytes.push(ws_slice[k])
+            }
+            raw_terms.push(RawTerm {
+                state: cur.to_u32(),
+                entry: TermEntry {
+                    brand_idx: bi.to_u32(),
+                    case_sensitive: alias.case_sensitive,
+                    pat_off,
+                    pat_len: plen.to_u32(),
+                },
+            })
+        }
+    }
+
+    // Group terminals by state into compact CSR arrays.
+    let counts: Vec<u32> = Vec.filled(num_states, 0u32)
+    for rt in raw_terms {
+        let st = rt.state.to_u64()
+        counts[st] = counts[st] + 1
+    }
+    let term_start: Vec<u32> = Vec.filled(num_states, 0u32)
+    let term_len: Vec<u32> = Vec.filled(num_states, 0u32)
+    let offset: u32 = 0
+    for st in 0u64..num_states {
+        term_start[st] = offset
+        term_len[st] = counts[st]
+        offset = offset + counts[st]
+    }
+    let terms: Vec<TermEntry> = Vec.filled(offset.to_u64(), TermEntry {
+        brand_idx: 0u32,
+        case_sensitive: false,
+        pat_off: 0u32,
+        pat_len: 0u32,
+    })
+    let cursor: Vec<u32> = term_start.clone()
+    for rt in raw_terms {
+        let st = rt.state.to_u64()
+        let pos = cursor[st].to_u64()
+        terms[pos] = rt.entry
+        cursor[st] = cursor[st] + 1
+    }
+
+    Trie {
+        trans,
+        term_start,
+        term_len,
+        terms,
+        pat_bytes,
+        brand_count: brands.len(),
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn check_case_exact(payload: [u8], start: u64, pat_bytes: [u8], pat_off: u64, pat_len: u64) -> bool {
+    let k: u64 = 0
+    while k < pat_len {
+        if fold_ws_byte(payload[start + k]) != pat_bytes[pat_off + k] {
+            return false
+        }
+        k += 1
+    }
+    true
+}
+
+/// Scans `payload` with the token-anchored trie.
+/// Sets `hit_flags[brand_idx] = 1` and increments `occs[brand_idx]` for each match.
+/// Returns `true` if any brand matched.
+@overflow(wrap)
+pub fn Trie.scan(t: Trie, payload: [u8], mut hit_flags: [u8], mut occs: [u64]) -> bool {
+    let n = payload.len()
+    if n == 0 { return false }
+    let trans = t.trans.view_of()
+    let term_start = t.term_start.view_of()
+    let term_len = t.term_len.view_of()
+    let terms = t.terms.view_of()
+    let pat_bytes = t.pat_bytes.view_of()
+
+    let any_hit = false
+    let i: u64 = 0
+    // Skip any leading non-word bytes to reach the first word start.
+    while i < n && !is_word_byte(payload[i]) {
+        i += 1
+    }
+
+    while i < n {
+        // Invariant: payload[i] is a word start (is_word_byte(payload[i]) and (i == 0 || !is_word_byte(payload[i-1]))).
+        let first = fold_byte(payload[i]).to_u64()
+        let st = trans[first].to_u64()
+        if st != 0 {
+            let j = i + 1
+            while true {
+                let tlen = term_len[st].to_u64()
+                if tlen != 0 && (j == n || !is_word_byte(payload[j])) {
+                    let t0 = term_start[st].to_u64()
+                    let k: u64 = 0
+                    while k < tlen {
+                        let entry = terms[t0 + k]
+                        let ok = if entry.case_sensitive {
+                            check_case_exact(payload, i, pat_bytes, entry.pat_off.to_u64(), entry.pat_len.to_u64())
+                        } else {
+                            true
+                        }
+                        if ok {
+                            let bi = entry.brand_idx.to_u64()
+                            hit_flags[bi] = 1u8
+                            occs[bi] += 1
+                            any_hit = true
+                        }
+                        k += 1
+                    }
+                }
+                if j >= n { break }
+                let nxt = trans[(st << 8) + fold_byte(payload[j]).to_u64()].to_u64()
+                if nxt == 0 { break }
+                st = nxt
+                j += 1
+            }
+        }
+
+        // Advance past the current word token, then past non-word separators to next word start.
+        i += 1
+        while i < n && is_word_byte(payload[i]) {
+            i += 1
+        }
+        while i < n && !is_word_byte(payload[i]) {
+            i += 1
+        }
+    }
+    any_hit
+}

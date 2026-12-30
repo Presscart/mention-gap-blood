@@ -1,0 +1,203 @@
+{
+  "focal_brand": "Stripe",
+  "brands": [
+    {
+      "name": "Shopify",
+      "aliases": [
+        { "pattern": "shopify", "case_sensitive": false },
+        { "pattern": "shopify.com", "case_sensitive": false }
+      ],
+      "owned_domains": ["shopify.com", "myshopify.com", "shopify.dev", "shop.app"]
+    },
+    {
+      "name": "WooCommerce",
+      "aliases": [
+        { "pattern": "woocommerce", "case_sensitive": false },
+        { "pattern": "woocommerce.com", "case_sensitive": false }
+      ],
+      "owned_domains": ["woocommerce.com", "woo.com"]
+    },
+    {
+      "name": "BigCommerce",
+      "aliases": [
+        { "pattern": "bigcommerce", "case_sensitive": false },
+        { "pattern": "bigcommerce.com", "case_sensitive": false }
+      ],
+      "owned_domains": ["bigcommerce.com", "mybigcommerce.com"]
+    },
+    {
+      "name": "Klaviyo",
+      "aliases": [
+        { "pattern": "klaviyo", "case_sensitive": false },
+        { "pattern": "klaviyo.com", "case_sensitive": false }
+      ],
+      "owned_domains": ["klaviyo.com"]
+    },
+    {
+      "name": "PayPal",
+      "aliases": [
+        { "pattern": "paypal", "case_sensitive": false },
+        { "pattern": "paypal.com", "case_sensitive": false }
+      ],
+      "owned_domains": ["paypal.com", "paypal.me"]
+    },
+    {
+      "name": "Stripe",
+      "aliases": [
+        { "pattern": "stripe", "case_sensitive": false },
+        { "pattern": "stripe.com", "case_sensitive": false }
+      ],
+      "owned_domains": ["stripe.com", "stripe.dev", "stripe.network"]
+    },
+    {
+      "name": "Stripe (domain-only)",
+      "aliases": [
+        { "pattern": "stripe.com", "case_sensitive": false }
+      ],
+      "owned_domains": ["stripe.com", "stripe.dev", "stripe.network"]
+    },
+    {
+      "name": "Adyen",
+      "aliases": [
+        { "pattern": "adyen", "case_sensitive": false },
+        { "pattern": "adyen.com", "case_sensitive": false }
+      ],
+      "owned_domains": ["adyen.com"]
+    },
+    {
+      "name": "HubSpot",
+      "aliases": [
+        { "pattern": "hubspot", "case_sensitive": false },
+        { "pattern": "hubspot.com", "case_sensitive": false }
+      ],
+      "owned_domains": ["hubspot.com", "hs-sites.com", "hubspotusercontent.com"]
+    },
+    {
+      "name": "Salesforce",
+      "aliases": [
+        { "pattern": "salesforce", "case_sensitive": false },
+        { "pattern": "salesforce.com", "case_sensitive": false }
+      ],
+      "owned_domains": ["salesforce.com", "force.com", "trailhead.com"]
+    },
+    {
+      "name": "Mailchimp",
+      "aliases": [
+        { "pattern": "mailchimp", "case_sensitive": false },
+        { "pattern": "mailchimp.com", "case_sensitive": false }
+      ],
+      "owned_domains": ["mailchimp.com", "list-manage.com", "eepurl.com"]
+    },
+    {
+      "name": "Zendesk",
+      "aliases": [
+        { "pattern": "zendesk", "case_sensitive": false },
+        { "pattern": "zendesk.com", "case_sensitive": false }
+      ],
+      "owned_domains": ["zendesk.com"]
+    },
+    {
+      "name": "Ahrefs",
+      "aliases": [
+        { "pattern": "ahrefs", "case_sensitive": false },
+        { "pattern": "ahrefs.com", "case_sensitive": false }
+      ],
+      "owned_domains": ["ahrefs.com"]
+    },
+    {
+      "name": "Semrush",
+      "aliases": [
+        { "pattern": "semrush", "case_sensitive": false },
+        { "pattern": "semrush.com", "case_sensitive": false }
+      ],
+      "owned_domains": ["semrush.com"]
+    },
+    {
+      "name": "Cloudflare",
+      "aliases": [
+        { "pattern": "cloudflare", "case_sensitive": false },
+        { "pattern": "cloudflare.com", "case_sensitive": false }
+      ],
+      "owned_domains": ["cloudflare.com", "pages.dev", "workers.dev", "cloudflareinsights.com"]
+    },
+    {
+      "name": "Vercel",
+      "aliases": [
+        { "pattern": "vercel", "case_sensitive": false },
+        { "pattern": "vercel.com", "case_sensitive": false }
+      ],
+      "owned_domains": ["vercel.com", "vercel.app", "vercel.sh"]
+    },
+    {
+      "name": "Datadog",
+      "aliases": [
+        { "pattern": "datadog", "case_sensitive": false },
+        { "pattern": "datadoghq.com", "case_sensitive": false }
+      ],
+      "owned_domains": ["datadoghq.com", "datadoghq.eu"]
+    },
+    {
+      "name": "Supabase",
+      "aliases": [
+        { "pattern": "supabase", "case_sensitive": false },
+        { "pattern": "supabase.com", "case_sensitive": false }
+      ],
+      "owned_domains": ["supabase.com", "supabase.co", "supabase.io"]
+    },
+    {
+      "name": "PostHog",
+      "aliases": [
+        { "pattern": "posthog", "case_sensitive": false },
+        { "pattern": "posthog.com", "case_sensitive": false }
+      ],
+      "owned_domains": ["posthog.com"]
+    },
+    {
+      "name": "Twilio",
+      "aliases": [
+        { "pattern": "twilio", "case_sensitive": false },
+        { "pattern": "twilio.com", "case_sensitive": false }
+      ],
+      "owned_domains": ["twilio.com", "twil.io"]
+    },
+    {
+      "name": "Okta",
+      "aliases": [
+        { "pattern": "okta", "case_sensitive": false },
+        { "pattern": "okta.com", "case_sensitive": false }
+      ],
+      "owned_domains": ["okta.com", "oktapreview.com"]
+    },
+    {
+      "name": "Snyk",
+      "aliases": [
+        { "pattern": "snyk", "case_sensitive": false },
+        { "pattern": "snyk.io", "case_sensitive": false }
+      ],
+      "owned_domains": ["snyk.io"]
+    },
+    {
+      "name": "CrowdStrike",
+      "aliases": [
+        { "pattern": "crowdstrike", "case_sensitive": false },
+        { "pattern": "crowdstrike.com", "case_sensitive": false }
+      ],
+      "owned_domains": ["crowdstrike.com"]
+    },
+    {
+      "name": "Notion (domain-only)",
+      "aliases": [
+        { "pattern": "notion.so", "case_sensitive": false },
+        { "pattern": "notion.site", "case_sensitive": false }
+      ],
+      "owned_domains": ["notion.so", "notion.site", "notion.com"]
+    },
+    {
+      "name": "Linear (domain-only)",
+      "aliases": [
+        { "pattern": "linear.app", "case_sensitive": false }
+      ],
+      "owned_domains": ["linear.app"]
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "mention_gap"
+    version: "0.1.0"
+    entry: "mention_gap.main"
+    ffi: Ffi {}
+}

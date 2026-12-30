@@ -1,0 +1,396 @@
+namespace mention_gap
+
+pub const MAX_RECORD_PAYLOAD: u64 = 8_388_608
+priv const MAX_HEADER_LINE: u64 = 65_536
+priv const MAX_VERSION_LINE: u64 = 64
+
+pub struct FramingError {
+    pub offset: u64
+    pub message: str
+}
+
+pub struct WarcMeta {
+    pub warc_type: str
+    pub target_uri: std.bytes.Bytes
+    pub warc_date: str
+    pub block_digest: str
+    pub content_lang: std.bytes.Bytes
+    pub content_length: u64
+    pub oversized: bool
+}
+
+@derive(Copy, Eq)
+priv enum FramerState {
+    LeadingBlank
+    LeadingBlankCr
+    VersionLine
+    HeaderLine
+    ReadPayload
+    DiscardPayload
+    TermStart
+    TermCr1
+    TermCr2
+    TermCr2Lf
+    TermLf2
+    ExpectNextOrEof
+}
+
+pub struct WarcFramer {
+    priv state: FramerState
+    priv byte_offset: u64
+    priv line_buf: std.bytes.Bytes
+    priv payload_buf: std.bytes.Bytes
+    priv rem_payload: u64
+    priv has_content_length: bool
+    priv warc_type: str
+    priv target_uri: std.bytes.Bytes
+    priv warc_date: str
+    priv block_digest: std.bytes.Bytes
+    priv content_lang: std.bytes.Bytes
+    priv content_length: u64
+    priv oversized: bool
+    priv saw_any_record: bool
+}
+
+pub fn WarcFramer.new() -> WarcFramer {
+    WarcFramer {
+        state: .LeadingBlank,
+        byte_offset: 0,
+        line_buf: std.bytes.Bytes.with_capacity(256),
+        payload_buf: std.bytes.Bytes.with_capacity(65536),
+        rem_payload: 0,
+        has_content_length: false,
+        warc_type: "",
+        target_uri: std.bytes.Bytes.with_capacity(256),
+        warc_date: "",
+        block_digest: std.bytes.Bytes.with_capacity(64),
+        content_lang: std.bytes.Bytes.with_capacity(32),
+        content_length: 0,
+        oversized: false,
+        saw_any_record: false,
+    }
+}
+
+priv fn reset_record_meta(mut f: WarcFramer) {
+    f.has_content_length = false
+    f.warc_type = ""
+    f.target_uri.clear()
+    f.warc_date = ""
+    f.block_digest.clear()
+    f.content_lang.clear()
+    f.content_length = 0
+    f.oversized = false
+}
+
+priv fn eq_ascii_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ca = if a[i] >= 'A' && a[i] <= 'Z' { a[i] + 32 } else { a[i] }
+        let cb = if b[i] >= 'A' && b[i] <= 'Z' { b[i] + 32 } else { b[i] }
+        if ca != cb { return false }
+    }
+    true
+}
+
+priv fn parse_content_length(val: [u8], off: u64) -> u64 fails { FramingError } {
+    let n = val.len()
+    if n == 0 || n > 12 {
+        fail FramingError { offset: off, message: "invalid Content-Length (must be 1..12 ASCII digits)" }
+    }
+    let acc: u64 = 0
+    for i in 0u64..n {
+        let c = val[i]
+        if c < '0' || c > '9' {
+            fail FramingError { offset: off, message: "non-digit byte in Content-Length" }
+        }
+        acc = acc * 10 + (c - '0').to_u64()
+    }
+    acc
+}
+
+priv fn parse_header_line(mut f: WarcFramer, line: [u8]) fails { FramingError } {
+    let n = line.len()
+    let colon: Option<u64> = .None
+    for i in 0u64..n {
+        if line[i] == ':' {
+            colon = .Some(i)
+            break
+        }
+    }
+    let .Some(cpos) = colon else {
+        fail FramingError { offset: f.byte_offset, message: "malformed WARC header line (missing colon)" }
+    }
+    let name = line[0..cpos]
+    let vstart = cpos + 1
+    let vend = n
+    while vstart < vend && (line[vstart] == ' ' || line[vstart] == '\t') {
+        vstart += 1
+    }
+    while vend > vstart && (line[vend - 1] == ' ' || line[vend - 1] == '\t') {
+        vend -= 1
+    }
+    let val = line[vstart..vend]
+
+    let k_cl: [u8] = "content-length"
+    let k_wt: [u8] = "warc-type"
+    let k_uri: [u8] = "warc-target-uri"
+    let k_date: [u8] = "warc-date"
+    let k_dig: [u8] = "warc-block-digest"
+    let k_lang: [u8] = "warc-identified-content-language"
+
+    if eq_ascii_ci(name, k_cl) {
+        f.content_length = parse_content_length(val, f.byte_offset)?
+        f.has_content_length = true
+    } else if eq_ascii_ci(name, k_wt) {
+        let out = std.bytes.Bytes.with_capacity(val.len())
+        for i in 0u64..val.len() {
+            let c = val[i]
+            out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+        }
+        f.warc_type = out.into_str_lossy()
+    } else if eq_ascii_ci(name, k_uri) {
+        f.target_uri.clear()
+        f.target_uri.push_bytes(val)
+    } else if eq_ascii_ci(name, k_date) {
+        let out = std.bytes.Bytes.with_capacity(val.len())
+        out.push_bytes(val)
+        f.warc_date = out.into_str_lossy()
+    } else if eq_ascii_ci(name, k_dig) {
+        f.block_digest.clear()
+        f.block_digest.push_bytes(val)
+    } else if eq_ascii_ci(name, k_lang) {
+        f.content_lang.clear()
+        f.content_lang.push_bytes(val)
+    }
+}
+
+priv fn is_valid_version_line(line: [u8]) -> bool {
+    let v10: [u8] = "WARC/1.0"
+    let v11: [u8] = "WARC/1.1"
+    if line.len() != 8 { return false }
+    let ok10 = true
+    let ok11 = true
+    for i in 0u64..8u64 {
+        if line[i] != v10[i] { ok10 = false }
+        if line[i] != v11[i] { ok11 = false }
+    }
+    ok10 || ok11
+}
+
+priv fn emit_current(mut f: WarcFramer, on_record: |(str, [u8], str, [u8], [u8], u64, bool, [u8])| -> ()) {
+    f.saw_any_record = true
+    let payload_view: [u8] = if f.oversized {
+        let empty: [u8] = ""
+        empty
+    } else {
+        f.payload_buf.view_of()
+    }
+    on_record((
+        f.warc_type.clone(),
+        f.target_uri.view_of(),
+        f.warc_date.clone(),
+        f.block_digest.view_of(),
+        f.content_lang.view_of(),
+        f.content_length,
+        f.oversized,
+        payload_view,
+    ))
+}
+
+pub fn WarcFramer.feed(
+    mut f: WarcFramer,
+    chunk: [u8],
+    on_record: |(str, [u8], str, [u8], [u8], u64, bool, [u8])| -> (),
+) fails { FramingError } {
+    let pos: u64 = 0
+    let n = chunk.len()
+    while pos < n {
+        match f.state {
+            .LeadingBlank => {
+                let b = chunk[pos]
+                if b == '\r' {
+                    pos += 1
+                    f.byte_offset += 1
+                    f.state = .LeadingBlankCr
+                } else if b == '\n' {
+                    pos += 1
+                    f.byte_offset += 1
+                } else {
+                    f.line_buf.clear()
+                    f.state = .VersionLine
+                }
+            },
+            .LeadingBlankCr => {
+                let b = chunk[pos]
+                pos += 1
+                f.byte_offset += 1
+                if b == '\n' {
+                    f.state = .LeadingBlank
+                } else {
+                    fail FramingError { offset: f.byte_offset, message: "expected LF after CR in leading blank line" }
+                }
+            },
+            .ExpectNextOrEof => {
+                // Must start with 'W' of WARC/1.0 or WARC/1.1 (no extra garbage or stray blank lines)
+                f.line_buf.clear()
+                f.state = .VersionLine
+            },
+            .VersionLine => {
+                let b = chunk[pos]
+                pos += 1
+                f.byte_offset += 1
+                if b == '\n' {
+                    let lb = f.line_buf.view_of()
+                    let eff_len = lb.len()
+                    if eff_len > 0 && lb[eff_len - 1] == '\r' {
+                        eff_len -= 1
+                    }
+                    if !is_valid_version_line(lb[0..eff_len]) {
+                        fail FramingError { offset: f.byte_offset, message: "expected WARC/1.0 or WARC/1.1 version line" }
+                    }
+                    reset_record_meta(mut f)
+                    f.line_buf.clear()
+                    f.state = .HeaderLine
+                } else {
+                    if f.line_buf.len() >= MAX_VERSION_LINE {
+                        fail FramingError { offset: f.byte_offset, message: "WARC version line too long" }
+                    }
+                    f.line_buf.push_byte(b)
+                }
+            },
+            .HeaderLine => {
+                // Fast scan for '\n' in chunk
+                let start = pos
+                let found_nl = false
+                while pos < n {
+                    if chunk[pos] == '\n' {
+                        found_nl = true
+                        break
+                    }
+                    pos += 1
+                }
+                let seg_len = pos - start
+                if f.line_buf.len() + seg_len > MAX_HEADER_LINE {
+                    fail FramingError { offset: f.byte_offset + seg_len, message: "WARC header line exceeds 64 KiB" }
+                }
+                if seg_len > 0 {
+                    f.line_buf.push_bytes(chunk[start..pos])
+                    f.byte_offset += seg_len
+                }
+                if found_nl {
+                    pos += 1
+                    f.byte_offset += 1
+                    let lb = f.line_buf.view_of()
+                    let eff_len = lb.len()
+                    if eff_len > 0 && lb[eff_len - 1] == '\r' {
+                        eff_len -= 1
+                    }
+                    if eff_len == 0 {
+                        if !f.has_content_length {
+                            fail FramingError { offset: f.byte_offset, message: "missing Content-Length header" }
+                        }
+                        f.payload_buf.clear()
+                        if f.content_length > MAX_RECORD_PAYLOAD {
+                            f.oversized = true
+                            f.rem_payload = f.content_length
+                            f.state = .DiscardPayload
+                        } else if f.content_length == 0 {
+                            f.oversized = false
+                            emit_current(mut f, on_record)
+                            f.state = .TermStart
+                        } else {
+                            f.oversized = false
+                            f.rem_payload = f.content_length
+                            f.state = .ReadPayload
+                        }
+                    } else {
+                        parse_header_line(mut f, lb[0..eff_len])?
+                    }
+                    f.line_buf.clear()
+                }
+            },
+            .ReadPayload => {
+                let avail = n - pos
+                let take = if avail < f.rem_payload { avail } else { f.rem_payload }
+                f.payload_buf.push_bytes(chunk[pos..(pos + take)])
+                pos += take
+                f.byte_offset += take
+                f.rem_payload -= take
+                if f.rem_payload == 0 {
+                    emit_current(mut f, on_record)
+                    f.state = .TermStart
+                }
+            },
+            .DiscardPayload => {
+                let avail = n - pos
+                let take = if avail < f.rem_payload { avail } else { f.rem_payload }
+                pos += take
+                f.byte_offset += take
+                f.rem_payload -= take
+                if f.rem_payload == 0 {
+                    emit_current(mut f, on_record)
+                    f.state = .TermStart
+                }
+            },
+            .TermStart => {
+                let b = chunk[pos]
+                pos += 1
+                f.byte_offset += 1
+                if b == '\r' {
+                    f.state = .TermCr1
+                } else if b == '\n' {
+                    f.state = .TermLf2
+                } else {
+                    fail FramingError { offset: f.byte_offset, message: "expected CRLF CRLF or LF LF record terminator" }
+                }
+            },
+            .TermCr1 => {
+                let b = chunk[pos]
+                pos += 1
+                f.byte_offset += 1
+                if b == '\n' {
+                    f.state = .TermCr2
+                } else {
+                    fail FramingError { offset: f.byte_offset, message: "expected LF after CR in record terminator (first EOL)" }
+                }
+            },
+            .TermCr2 => {
+                let b = chunk[pos]
+                pos += 1
+                f.byte_offset += 1
+                if b == '\r' {
+                    f.state = .TermCr2Lf
+                } else {
+                    fail FramingError { offset: f.byte_offset, message: "expected CRLF CRLF record terminator (mixed EOL rejected)" }
+                }
+            },
+            .TermCr2Lf => {
+                let b = chunk[pos]
+                pos += 1
+                f.byte_offset += 1
+                if b == '\n' {
+                    f.state = .ExpectNextOrEof
+                } else {
+                    fail FramingError { offset: f.byte_offset, message: "expected LF after CR in record terminator (second EOL)" }
+                }
+            },
+            .TermLf2 => {
+                let b = chunk[pos]
+                pos += 1
+                f.byte_offset += 1
+                if b == '\n' {
+                    f.state = .ExpectNextOrEof
+                } else {
+                    fail FramingError { offset: f.byte_offset, message: "expected LF LF record terminator (mixed EOL rejected)" }
+                }
+            },
+        }
+    }
+}
+
+pub fn WarcFramer.finish(f: WarcFramer) fails { FramingError } {
+    match f.state {
+        .LeadingBlank | .ExpectNextOrEof => (),
+        _ => fail FramingError { offset: f.byte_offset, message: "truncated WARC record at EOF" },
+    }
+}

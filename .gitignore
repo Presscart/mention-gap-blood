@@ -1,0 +1,12 @@
+.blood/
+mention-gap
+mention-gap-checked
+bench/rust/target/
+bench/data/
+cc-sample/
+*.warc.wet
+*.warc.wet.gz
+!bench/fixtures/sample.warc.wet
+__pycache__/
+*.pyc
+.DS_Store

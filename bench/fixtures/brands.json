@@ -1,0 +1,11 @@
+{
+  "focal_brand": "Stripe",
+  "brands": [
+    {"name":"Stripe","aliases":[{"pattern":"stripe"},{"pattern":"stripe"},{"pattern":"stripe.com"}],"owned_domains":["Stripe.COM."]},
+    {"name":"Red Hat","aliases":[{"pattern":"Red Hat"}]},
+    {"name":"Hatch","aliases":[{"pattern":"Hatch"}]},
+    {"name":"Analytics","aliases":[{"pattern":"Google Analytics"}]},
+    {"name":"Case","aliases":[{"pattern":"AT&T","case_sensitive":true}]},
+    {"name":"Café","aliases":[{"pattern":"New York"},{"pattern":"York City"},{"pattern":"New"}]}
+  ]
+}

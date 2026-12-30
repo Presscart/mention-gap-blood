@@ -1,0 +1,28 @@
+[package]
+name = "mention-gap"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "src/common.rs"
+
+[features]
+default = ["flate2/rust_backend"]
+zlib-backend = ["flate2/zlib-rs"]
+
+[dependencies]
+aho-corasick = "1.1"
+flate2 = { version = "1.1", default-features = false }
+rayon = "1.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[profile.release-checked]
+inherits = "release"
+overflow-checks = true

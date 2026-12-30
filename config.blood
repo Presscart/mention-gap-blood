@@ -1,0 +1,429 @@
+namespace mention_gap
+
+pub struct ConfigError {
+    pub message: str
+}
+
+pub struct AliasSpec {
+    pub pattern: str
+    pub case_sensitive: bool = false
+}
+
+pub struct BrandSpec {
+    pub name: str
+    pub aliases: Vec<AliasSpec>
+    pub owned_domains: Vec<str>
+}
+
+@derive(Copy, Eq)
+pub enum OutputFormat {
+    Json
+    Md
+}
+
+pub struct ScanConfig {
+    pub focal_brand: str
+    pub focal_brand_idx: Option<u64>
+    pub brands: Vec<BrandSpec>
+    pub exclude_domains: Vec<str>
+    pub include_self: bool = false
+    pub lang_filter: str = "any"
+    pub top_n: u64 = 50
+    pub min_competitors: u64 = 1
+    pub threads: u64 = 1
+    pub out_json: Option<str> = .None
+    pub out_md: Option<str> = .None
+    pub format: OutputFormat = .Json
+    pub inputs: Vec<str>
+}
+
+priv fn trim_ascii_str(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let start: u64 = 0
+    while start < n && (b[start] == ' ' || b[start] == '\t' || b[start] == '\r' || b[start] == '\n') {
+        start += 1
+    }
+    let end = n
+    while end > start && (b[end - 1] == ' ' || b[end - 1] == '\t' || b[end - 1] == '\r' || b[end - 1] == '\n') {
+        end -= 1
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    out.push_bytes(b[start..end])
+    out.into_str_lossy()
+}
+
+priv fn split_byte(s: str, sep: u8) -> Vec<str> {
+    let b: [u8] = s
+    let n = b.len()
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0u64..n {
+        if b[i] == sep {
+            let part = std.bytes.Bytes.with_capacity(i - start)
+            part.push_bytes(b[start..i])
+            out.push(part.into_str_lossy())
+            start = i + 1
+        }
+    }
+    let last = std.bytes.Bytes.with_capacity(n - start)
+    last.push_bytes(b[start..n])
+    out.push(last.into_str_lossy())
+    out
+}
+
+priv fn find_byte(s: str, target: u8) -> Option<u64> {
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        if b[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn has_ascii_ws(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_sugar_spec(raw: str) -> BrandSpec fails { ConfigError } {
+    let trimmed = trim_ascii_str(raw)
+    if trimmed.is_empty() {
+        fail ConfigError { message: "empty brand specification" }
+    }
+    let name: str = ""
+    let alias_strs: Vec<str> = []
+    match find_byte(trimmed, '=') {
+        .Some(eq_pos) => {
+            let b: [u8] = trimmed
+            let nb = std.bytes.Bytes.with_capacity(eq_pos)
+            nb.push_bytes(b[0..eq_pos])
+            name = trim_ascii_str(nb.into_str_lossy())
+            let rb = std.bytes.Bytes.with_capacity(b.len() - eq_pos - 1)
+            rb.push_bytes(b[(eq_pos + 1)..b.len()])
+            let rhs = rb.into_str_lossy()
+            let parts = split_byte(rhs, '|')
+            for p in parts {
+                let tp = trim_ascii_str(p)
+                if tp.is_empty() {
+                    fail ConfigError { message: "empty alias in brand '$name'" }
+                }
+                alias_strs.push(tp)
+            }
+        },
+        .None => {
+            name = trimmed
+            alias_strs.push(name.clone())
+        },
+    }
+    if name.is_empty() {
+        fail ConfigError { message: "brand name cannot be empty" }
+    }
+    if alias_strs.is_empty() {
+        fail ConfigError { message: "brand '$name' has no aliases" }
+    }
+    let aliases: Vec<AliasSpec> = []
+    let owned: Vec<str> = []
+    for a in alias_strs {
+        if !has_ascii_ws(a) && find_byte(a, '.') is .Some(_) {
+            if normalize_domain_str(a) is .Some(dom) {
+                if !owned.contains(dom) {
+                    owned.push(dom)
+                }
+            }
+        }
+        aliases.push(AliasSpec { pattern: a.clone(), case_sensitive: false })
+    }
+    BrandSpec { name, aliases, owned_domains: owned }
+}
+
+priv fn parse_brands_json(bytes: [u8]) -> (str, Vec<BrandSpec>) fails { ConfigError } {
+    let cur = std.json.Cursor.new(bytes)
+    let focal: str = (cur.opt_str("focal_brand") catch {
+        std.json.Bad { .. } => fail ConfigError { message: "invalid JSON in --brands-file (focal_brand)" }
+    }) ?? ""
+    let brands_cur = cur.field("brands") catch {
+        std.json.Bad { .. } => fail ConfigError { message: "missing or invalid 'brands' array in --brands-file" }
+    }
+    let brands: Vec<BrandSpec> = []
+    while true {
+        let elem_opt = brands_cur.next_elem() catch {
+            std.json.Bad { .. } => fail ConfigError { message: "malformed 'brands' array in --brands-file" }
+        }
+        let .Some(bc) = elem_opt else { break }
+        let name = bc.field("name") catch {
+            std.json.Bad { .. } => fail ConfigError { message: "brand entry missing 'name'" }
+        }
+        let name_str = name.as_str() catch {
+            std.json.Bad { .. } => fail ConfigError { message: "brand 'name' must be a string" }
+        }
+        let aliases_cur = bc.field("aliases") catch {
+            std.json.Bad { .. } => fail ConfigError { message: "brand '$name_str' missing 'aliases'" }
+        }
+        let aliases: Vec<AliasSpec> = []
+        while true {
+            let a_opt = aliases_cur.next_elem() catch {
+                std.json.Bad { .. } => fail ConfigError { message: "malformed 'aliases' for '$name_str'" }
+            }
+            let .Some(ac) = a_opt else { break }
+            let kind = ac.kind() catch {
+                std.json.Bad { .. } => fail ConfigError { message: "invalid alias entry for '$name_str'" }
+            }
+            match kind {
+                .Str => {
+                    let pat = ac.as_str() catch {
+                        std.json.Bad { .. } => fail ConfigError { message: "invalid alias string for '$name_str'" }
+                    }
+                    aliases.push(AliasSpec { pattern: pat, case_sensitive: false })
+                },
+                .Object => {
+                    let pat_c = ac.field("pattern") catch {
+                        std.json.Bad { .. } => fail ConfigError { message: "alias object missing 'pattern' for '$name_str'" }
+                    }
+                    let pat = pat_c.as_str() catch {
+                        std.json.Bad { .. } => fail ConfigError { message: "alias 'pattern' must be string for '$name_str'" }
+                    }
+                    let cs = ac.bool_or("case_sensitive", false) catch {
+                        std.json.Bad { .. } => fail ConfigError { message: "alias 'case_sensitive' must be bool for '$name_str'" }
+                    }
+                    aliases.push(AliasSpec { pattern: pat, case_sensitive: cs })
+                },
+                _ => fail ConfigError { message: "alias entry must be string or object for '$name_str'" },
+            }
+        }
+        let owned: Vec<str> = []
+        let owned_opt = bc.opt_field("owned_domains") catch {
+            std.json.Bad { .. } => fail ConfigError { message: "malformed 'owned_domains' for '$name_str'" }
+        }
+        if owned_opt is .Some(oc_init) {
+            let oc = oc_init
+            while true {
+                let d_opt = oc.next_elem() catch {
+                    std.json.Bad { .. } => fail ConfigError { message: "malformed owned_domain entry for '$name_str'" }
+                }
+                let .Some(dc) = d_opt else { break }
+                let raw_d = dc.as_str() catch {
+                    std.json.Bad { .. } => fail ConfigError { message: "owned_domain must be string for '$name_str'" }
+                }
+                if normalize_domain_str(raw_d) is .Some(nd) {
+                    if !owned.contains(nd) {
+                        owned.push(nd)
+                    }
+                } else {
+                    fail ConfigError { message: "invalid owned_domain '$raw_d' for '$name_str'" }
+                }
+            }
+        }
+        brands.push(BrandSpec { name: name_str, aliases, owned_domains: owned })
+    }
+    (focal, brands)
+}
+
+pub fn parse_cli(args: [str]) -> ScanConfig needs { std.sys.Fs } fails { ConfigError } {
+    let brands_file: Option<str> = .None
+    let brand_specs: Vec<BrandSpec> = []
+    let comp_specs: Vec<BrandSpec> = []
+    let exclude_domains: Vec<str> = []
+    let include_self: bool = false
+    let lang_filter: str = "any"
+    let top_n: u64 = 50
+    let min_competitors: u64 = 1
+    let threads: u64 = 1
+    let out_json: Option<str> = .None
+    let out_md: Option<str> = .None
+    let format: OutputFormat = .Json
+    let inputs: Vec<str> = []
+
+    let i: u64 = 0
+    let n = args.len()
+    let end_flags = false
+    while i < n {
+        let arg = args[i]
+        if end_flags || !arg.starts_with("--") || arg == "-" {
+            inputs.push(arg.clone())
+            i += 1
+            continue
+        }
+        if arg == "--" {
+            end_flags = true
+            i += 1
+            continue
+        }
+        if arg == "--include-self" {
+            include_self = true
+            i += 1
+            continue
+        }
+        if i + 1 >= n {
+            fail ConfigError { message: "flag '$arg' requires a value" }
+        }
+        let val = args[i + 1]
+        match arg {
+            "--brands-file" => {
+                brands_file = .Some(val.clone())
+            },
+            "--brand" => {
+                brand_specs.push(parse_sugar_spec(val)?)
+            },
+            "--competitor" => {
+                comp_specs.push(parse_sugar_spec(val)?)
+            },
+            "--competitors" => {
+                let parts = split_byte(val, ',')
+                for p in parts {
+                    let tp = trim_ascii_str(p)
+                    if !tp.is_empty() {
+                        comp_specs.push(parse_sugar_spec(tp)?)
+                    }
+                }
+            },
+            "--exclude-domain" => {
+                if normalize_domain_str(val) is .Some(nd) {
+                    if !exclude_domains.contains(nd) {
+                        exclude_domains.push(nd)
+                    }
+                } else {
+                    fail ConfigError { message: "invalid --exclude-domain '$val'" }
+                }
+            },
+            "--lang" => {
+                lang_filter = std.text.ascii_lower_str(trim_ascii_str(val))
+                if lang_filter.is_empty() {
+                    fail ConfigError { message: "--lang cannot be empty" }
+                }
+            },
+            "--top" => {
+                top_n = std.num.parse_u64(val) catch {
+                    std.Malformed { .. } => fail ConfigError { message: "invalid --top '$val'" },
+                    std.Overflow { .. } => fail ConfigError { message: "invalid --top '$val'" },
+                }
+            },
+            "--min-competitors" => {
+                min_competitors = std.num.parse_u64(val) catch {
+                    std.Malformed { .. } => fail ConfigError { message: "invalid --min-competitors '$val'" },
+                    std.Overflow { .. } => fail ConfigError { message: "invalid --min-competitors '$val'" },
+                }
+            },
+            "--threads" => {
+                threads = std.num.parse_u64(val) catch {
+                    std.Malformed { .. } => fail ConfigError { message: "invalid --threads '$val'" },
+                    std.Overflow { .. } => fail ConfigError { message: "invalid --threads '$val'" },
+                }
+                if threads == 0 {
+                    fail ConfigError { message: "--threads must be >= 1" }
+                }
+            },
+            "--out-json" => {
+                out_json = .Some(val.clone())
+            },
+            "--out-md" => {
+                out_md = .Some(val.clone())
+            },
+            "--format" => {
+                match val {
+                    "json" => format = .Json,
+                    "md" => format = .Md,
+                    _ => fail ConfigError { message: "invalid --format '$val' (expected json or md)" },
+                }
+            },
+            _ => fail ConfigError { message: "unknown flag '$arg'" },
+        }
+        i += 2
+    }
+
+    let focal_brand: str = ""
+    let brands: Vec<BrandSpec> = []
+
+    if brands_file is .Some(bf_path) {
+        let raw = std.sys.Fs.read(bf_path) catch {
+            std.sys.IoError { .. } => fail ConfigError { message: "failed to read --brands-file '$bf_path'" }
+        }
+        let parsed = parse_brands_json(raw.view_of())?
+        focal_brand = parsed.0
+        brands = parsed.1
+    }
+
+    if !brand_specs.is_empty() {
+        if focal_brand.is_empty() {
+            focal_brand = brand_specs[0].name.clone()
+        }
+        for b in move brand_specs {
+            brands.push(move b)
+        }
+    }
+    for c in move comp_specs {
+        brands.push(move c)
+    }
+
+    if brands.is_empty() {
+        fail ConfigError { message: "no brands configured: pass --brands-file or --brand" }
+    }
+    if inputs.is_empty() {
+        fail ConfigError { message: "no input paths provided" }
+    }
+
+    // Check unique brand names and resolve focal_brand_idx.
+    let focal_idx: Option<u64> = .None
+    for bi in 0u64..brands.len() {
+        if brands[bi].name.is_empty() {
+            fail ConfigError { message: "brand name cannot be empty" }
+        }
+        if brands[bi].aliases.is_empty() {
+            fail ConfigError { message: "brand '${brands[bi].name}' has no aliases" }
+        }
+        for bj in (bi + 1)..brands.len() {
+            if brands[bi].name == brands[bj].name {
+                fail ConfigError { message: "duplicate brand name '${brands[bi].name}'" }
+            }
+        }
+        if !focal_brand.is_empty() && brands[bi].name == focal_brand {
+            focal_idx = .Some(bi)
+        }
+    }
+    if focal_brand.is_empty() {
+        focal_brand = brands[0].name.clone()
+        focal_idx = .Some(0)
+    } else if focal_idx.is_none() {
+        fail ConfigError { message: "focal_brand '$focal_brand' not found in brands list" }
+    }
+
+    // Build combined excluded domain list if !include_self.
+    let all_excluded: Vec<str> = []
+    for d in exclude_domains {
+        if !all_excluded.contains(d) {
+            all_excluded.push(d.clone())
+        }
+    }
+    if !include_self {
+        for b in brands {
+            for d in b.owned_domains {
+                if !all_excluded.contains(d) {
+                    all_excluded.push(d.clone())
+                }
+            }
+        }
+    }
+
+    ScanConfig {
+        focal_brand,
+        focal_brand_idx: focal_idx,
+        brands,
+        exclude_domains: all_excluded,
+        include_self,
+        lang_filter,
+        top_n,
+        min_competitors,
+        threads,
+        out_json,
+        out_md,
+        format,
+        inputs,
+    }
+}

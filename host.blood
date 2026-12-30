@@ -1,0 +1,169 @@
+namespace mention_gap
+
+@inline(always)
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+pub fn normalize_domain_bytes(raw: [u8]) -> Option<str> {
+    let n = raw.len()
+    if n == 0 { return .None }
+    let start: u64 = 0
+    let end = n
+    // Strip single trailing dot
+    if end > start && raw[end - 1] == '.' {
+        end -= 1
+    }
+    if end <= start { return .None }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(ascii_lower_byte(raw[i]))
+    }
+    let b = out.view_of()
+    let off: u64 = 0
+    if b.len() >= 4 && b[0] == 'w' && b[1] == 'w' && b[2] == 'w' && b[3] == '.' {
+        off = 4
+    }
+    let hlen = b.len() - off
+    if hlen == 0 || hlen > 253 { return .None }
+    let has_dot = false
+    let prev_dot = false
+    for i in off..b.len() {
+        let c = b[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-'
+        if !ok { return .None }
+        if i == off && (c == '.' || c == '-') { return .None }
+        if i + 1 == b.len() && (c == '.' || c == '-') { return .None }
+        if c == '.' {
+            if prev_dot { return .None }
+            has_dot = true
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+    }
+    if !has_dot { return .None }
+    let res = std.bytes.Bytes.with_capacity(hlen)
+    res.push_bytes(b[off..b.len()])
+    .Some(res.into_str_lossy())
+}
+
+pub fn normalize_domain_str(s: str) -> Option<str> {
+    let b: [u8] = s
+    let start: u64 = 0
+    let end = b.len()
+    while start < end && (b[start] == ' ' || b[start] == '\t') {
+        start += 1
+    }
+    while end > start && (b[end - 1] == ' ' || b[end - 1] == '\t') {
+        end -= 1
+    }
+    normalize_domain_bytes(b[start..end])
+}
+
+pub fn normalize_host_from_uri(uri: [u8]) -> Option<str> {
+    let n = uri.len()
+    let pos: u64 = 0
+    if n >= 7
+        && ascii_lower_byte(uri[0]) == 'h'
+        && ascii_lower_byte(uri[1]) == 't'
+        && ascii_lower_byte(uri[2]) == 't'
+        && ascii_lower_byte(uri[3]) == 'p'
+        && uri[4] == ':'
+        && uri[5] == '/'
+        && uri[6] == '/'
+    {
+        pos = 7
+    } else if n >= 8
+        && ascii_lower_byte(uri[0]) == 'h'
+        && ascii_lower_byte(uri[1]) == 't'
+        && ascii_lower_byte(uri[2]) == 't'
+        && ascii_lower_byte(uri[3]) == 'p'
+        && ascii_lower_byte(uri[4]) == 's'
+        && uri[5] == ':'
+        && uri[6] == '/'
+        && uri[7] == '/'
+    {
+        pos = 8
+    } else {
+        return .None
+    }
+
+    let auth_end = pos
+    while auth_end < n && uri[auth_end] != '/' && uri[auth_end] != '?' && uri[auth_end] != '#' {
+        auth_end += 1
+    }
+    if auth_end == pos { return .None }
+
+    // Strip userinfo@ (after last '@')
+    let host_start = pos
+    for i in pos..auth_end {
+        if uri[i] == '@' {
+            host_start = i + 1
+        }
+    }
+    if host_start >= auth_end { return .None }
+    // Reject IPv6 bracket hosts in v0.1
+    if uri[host_start] == '[' { return .None }
+
+    // Strip :port (before first ':')
+    let host_end = host_start
+    while host_end < auth_end && uri[host_end] != ':' {
+        host_end += 1
+    }
+    if host_end == host_start { return .None }
+
+    normalize_domain_bytes(uri[host_start..host_end])
+}
+
+pub fn domain_matches(host: str, domain: str) -> bool {
+    let hb: [u8] = host
+    let db: [u8] = domain
+    let hl = hb.len()
+    let dl = db.len()
+    if hl == dl {
+        return host == domain
+    }
+    if hl > dl && hb[hl - dl - 1] == '.' {
+        let start = hl - dl
+        for i in 0u64..dl {
+            if hb[start + i] != db[i] {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+pub fn is_domain_excluded(host: str, excluded: [str]) -> bool {
+    for i in 0u64..excluded.len() {
+        if domain_matches(host, excluded[i]) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn extract_primary_lang(val: [u8]) -> str {
+    let n = val.len()
+    let end = n
+    for i in 0u64..n {
+        if val[i] == ',' {
+            end = i
+            break
+        }
+    }
+    let start: u64 = 0
+    while start < end && (val[start] == ' ' || val[start] == '\t') {
+        start += 1
+    }
+    while end > start && (val[end - 1] == ' ' || val[end - 1] == '\t') {
+        end -= 1
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(ascii_lower_byte(val[i]))
+    }
+    out.into_str_lossy()
+}
